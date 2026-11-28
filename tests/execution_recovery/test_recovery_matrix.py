@@ -13,6 +13,7 @@ corresponds to an entry in the post-audit recovery matrix and must fail closed:
     Test 8: crash after send / before acknowledgement — deterministic recovery
     Test 9: TWAP disabled — no import/runtime path available
 """
+import hashlib
 import json
 import threading
 from datetime import datetime, timezone
@@ -195,7 +196,7 @@ def make_engine(tmp_path, adapter, instruments=("SPY",), initialize=True,
 def make_intent(instrument="SPY", side="BUY", quantity="1", price="450.00",
                 strategy_id="recovery-strat", certificate_ref=None):
     return TradeIntent(
-        strategy_id, "recovery-pkg", "test-1",
+        strategy_id, RECOVERY_PACKAGE_DIGEST, "test-1",
         instrument, side, quantity, "MARKET", "DAY", "1.0",
         TS_NOW, price=price,
         certificate_ref=certificate_ref or "legacy-tests-bypass-cert-gate-via-conftest",
@@ -558,12 +559,14 @@ class TestBracketDisabled:
 # ---------------------------------------------------------------------------
 
 PRIV_BYTES = b"TITAN_TEST_ED25519_KEY_32_BYTES!"   # matches tests/conftest.py pubkey env
+RECOVERY_PACKAGE_DIGEST = hashlib.sha256(b"recovery-test-package").hexdigest()
 
 
 def _scope_cert(strategy_id="recovery-strat", instrument="SPY", side="BUY",
                 max_quantity=1, account="test-1", nonce=None, parameters=None):
     return create_signed_certificate(
         PRIV_BYTES, strategy_id=strategy_id, expires_at="2099-01-01T00:00:00Z",
+        content_digest=RECOVERY_PACKAGE_DIGEST,
         parameters=parameters if parameters is not None else
         execution_scope_parameters(instrument=instrument, side=side,
                                    max_quantity=max_quantity, account=account),
@@ -635,7 +638,8 @@ class TestCertificateScope:
         engine = make_engine(tmp_path, StubBroker())
         cert = create_signed_certificate(
             PRIV_BYTES, strategy_id="recovery-strat",
-            expires_at="2099-01-01T00:00:00Z")     # identity only, no scope
+            expires_at="2099-01-01T00:00:00Z",
+            content_digest=RECOVERY_PACKAGE_DIGEST)  # identity only, no scope
         intent = make_intent(certificate_ref=cert_json(cert))
         with pytest.raises(ValueError, match="scope incomplete"):
             engine.submit_intent(intent)

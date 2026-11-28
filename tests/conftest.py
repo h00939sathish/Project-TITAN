@@ -1,6 +1,7 @@
 import pytest
 import os
 import json
+import hashlib
 import sys
 import types
 from decimal import Decimal
@@ -76,15 +77,24 @@ def certify(intent):
     from titan.research.promotion_certificate import (
         create_signed_certificate, execution_scope_parameters)
 
+    package_digest = intent.strategy_package_digest
+    if (
+        not isinstance(package_digest, str)
+        or len(package_digest) != 64
+        or any(char not in "0123456789abcdef" for char in package_digest)
+    ):
+        # This fixture opts tests into behavior behind the provenance gate.
+        # Gate-specific tests must bypass this helper and retain invalid input.
+        package_digest = hashlib.sha256(b"titan-test-package").hexdigest()
     scope = execution_scope_parameters(
         instrument=intent.instrument_id, side=intent.side,
         max_quantity=int(Decimal(intent.quantity)), account=intent.account_id)
     cert = create_signed_certificate(_TEST_PRIV, intent.strategy_id, "2099-01-01T00:00:00Z",
-                                     parameters=scope)
+                                     content_digest=package_digest, parameters=scope)
     # Constructor, not from_json: from_json re-validates fields, and tests behind the
     # gate deliberately submit malformed timestamps/prices for the engine to reject.
     return TradeIntent(
-        intent.strategy_id, intent.strategy_package_digest, intent.account_id,
+        intent.strategy_id, package_digest, intent.account_id,
         intent.instrument_id, intent.side, intent.quantity, intent.order_type,
         intent.time_in_force, intent.risk_profile_version, intent.market_data_timestamp,
         price=intent.price, stop_price=intent.stop_price,

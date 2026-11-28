@@ -57,6 +57,10 @@ class PromotionCertificateRegistry:
     def verify(self, cert: Certificate, public_key: Optional[Union[str, bytes, Any]] = None) -> bool:
         if cert is None:
             raise ValueError("Missing certificate")
+
+        nonce = getattr(cert, "nonce", None)
+        if nonce is not None and (not isinstance(nonce, str) or not nonce):
+            raise ValueError("Invalid certificate nonce")
         
         # Check expiry
         if not cert.expires_at or not isinstance(cert.expires_at, str):
@@ -92,8 +96,8 @@ class PromotionCertificateRegistry:
         }
         # Nonce participates in the signature ONLY when present, so
         # certificates issued before the field existed still verify.
-        if getattr(cert, "nonce", None):
-            payload["nonce"] = cert.nonce
+        if nonce is not None:
+            payload["nonce"] = nonce
         payload_bytes = self._canonical_json(payload)
 
         try:
@@ -120,6 +124,9 @@ def create_signed_certificate(
 ) -> Certificate:
     if not CRYPTO_AVAILABLE:
         raise RuntimeError("cryptography library is required for create_signed_certificate")
+
+    if nonce is not None and (not isinstance(nonce, str) or not nonce):
+        raise ValueError("nonce must be a non-empty string when provided")
 
     if isinstance(private_key, str):
         private_key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key.strip()))

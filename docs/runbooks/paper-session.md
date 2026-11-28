@@ -58,6 +58,53 @@ gate.trigger_kill_switch()
 
 Before enabling a paper strategy, record a successful reconciliation whose position and cash snapshots come from the configured adapter. A missing or failed snapshot is a HALTED condition; do not replace it with portfolio state.
 
+## Canonical Alpaca equity rebalance runner
+
+The `scripts/run_live_paper_session.py` command is dry-run by default. Paper
+submission is selected only with `--live`; it still requires a valid, existing
+signed execution certificate and never issues or repairs one.
+
+Before paper mode constructs an adapter, it verifies the checked-in
+`daily-rebalance.v1.json` package manifest against the runner, rebalance
+orchestrator, factor, data-universe, PIT-event, and compliance source files. A
+missing or changed file blocks the run. The certificate's content digest must
+match the verified package digest.
+
+For a multi-order rebalance, configure `TITAN_EXEC_CERT_REFS` as a JSON object
+keyed by `SYMBOL|SIDE` (for example, `AAPL|BUY`) with one already-signed
+certificate object per proposal. Each certificate must bind the exact strategy,
+package digest, instrument, side, account, and quantity bound. The older
+`TITAN_EXEC_CERT_REF` variable is for a one-intent cycle. The engine preflights
+all proposal certificates before dispatch, does not consume their nonces during
+preflight, and verifies each one again during `submit_intent`. A nonce is
+atomically reserved and durably consumed at the `OrderSubmitted` boundary
+before adapter contact. A rejected preflight sends no orders. After submissions
+begin, risk or broker failures can still leave a partial batch; the runner halts
+and requires reconciliation.
+
+Certificate nonces must be non-empty strings when present. Startup recovery
+triggers the persistent kill switch if an `OrderSubmitted` event contains a
+malformed nonce; it never treats malformed nonce state as unused.
+
+The current promotion-certificate registry has no trusted revocation source.
+Do not arm or operate certificate-backed execution until a revocation source
+and its verification contract are accepted and implemented.
+
+Set `TITAN_BROKER_TRUTH_MAX_AGE_SECONDS` to an explicit positive finite number.
+The runner synchronizes and reconciles positions and cash, then blocks strategy
+evaluation if either snapshot is missing, malformed, future-dated, stale, or
+unverified. Current adapter timestamps record retrieval time, so this is an
+observation-age bound and does not establish vendor-native source-data age.
+
+Risk state remains HALTED unless it has already been initialized through the
+existing authorized two-person process. The runner never initializes or
+releases it automatically. Review
+`execution.certificate_rejections`,
+`execution.broker_truth_freshness_rejections`, and
+`execution.paper_runner_preflight_rejections`; the current registry is
+process-local, so an operator deployment must export/scrape these metrics for
+alerting. Any such rejection blocks routing.
+
 ## Restarting a session
 
 ```bash

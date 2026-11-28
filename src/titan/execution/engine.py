@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -93,6 +95,17 @@ def _canonical_status(status: str) -> str:
     return _CANONICAL_STATUS_MAP.get(s.lower(), s)
 
 
+def _is_uuid(value: str | None) -> bool:
+    """True when value is a parseable UUID string."""
+    if not value:
+        return False
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
 def _parse_qty(value) -> int:
     """Parse a broker filled-quantity ("3", "3.0", "3.5") as an integer share
     count. Unparseable values parse as 0 — never raise into the fill path."""
@@ -101,6 +114,8 @@ def _parse_qty(value) -> int:
     except (TypeError, ValueError):
         return 0
 from titan.operations._metrics_integration import (
+    certificate_rejections,
+    broker_truth_freshness_rejections,
     intents_evaluated,
     intents_rejected,
     orders_filled,
@@ -122,6 +137,7 @@ from ._broker_types import (
     BrokerFill,
     BrokerOrderAcknowledgement,
     BrokerOrderId,
+    BrokerTruthFreshness,
     OrderResult,
     Session,
 )
@@ -136,6 +152,9 @@ class PaperConfig:
     account_id: str = "paper-1"
     client_order_prefix: str = "tit-paper-"
     state_path: str = ".titan_state.json"
+    # None preserves legacy behavior for non-runner callers. The canonical
+    # paper runner requires an explicit positive age bound and supplies it here.
+    broker_truth_max_age_seconds: Optional[float] = None
     # Authorized approver identities (init/release two-person gate). When
     # non-empty, every asserted approver must be a member (ADR-020).
     authorized_approvers: tuple[str, ...] = ()
@@ -151,6 +170,19 @@ class PaperConfig:
     # Audit: engine.py:736 previously hardcoded fees=Money("0") regardless of config.
     commission_bps: str = "0"
     spread_bps: str = "0"
+
+    def __post_init__(self) -> None:
+        maximum_age = self.broker_truth_max_age_seconds
+        if maximum_age is None:
+            return
+        if (
+            isinstance(maximum_age, bool)
+            or not isinstance(maximum_age, (int, float))
+            or not math.isfinite(float(maximum_age))
+            or float(maximum_age) <= 0
+        ):
+            raise ValueError("broker_truth_max_age_seconds must be finite and positive")
+        self.broker_truth_max_age_seconds = float(maximum_age)
 
 
 @dataclass
@@ -207,9 +239,12 @@ class PaperTradingEngine:
         self.certificate_registry = PromotionCertificateRegistry(public_key_hex=pub_key)
         
         self._seen_init_nonces: set[str] = set()
-        # Consumed certificate nonces (P0 A1): a nonce-bearing promotion
-        # certificate authorizes exactly ONE accepted broker order.
+        # A nonce-bearing certificate authorizes one broker submission attempt.
+        # Reservations serialize concurrent submits; consumed values persist in
+        # the OrderSubmitted event before the adapter is contacted.
+        self._cert_nonce_lock = threading.Lock()
         self._seen_cert_nonces: set[str] = set()
+        self._reserved_cert_nonces: set[str] = set()
         # Reconstruct replay protection from durable events: a restart must
         # not allow a previously-used initialization nonce to be replayed
         # (nonce replay protection survives process restarts, ADR-020).
@@ -248,7 +283,18 @@ class PaperTradingEngine:
         # fetched. Written by reconcile() under self._lock; default fail-closed.
         self._broker_positions_verified = False
         self._broker_cash_verified = False
+        self._broker_positions_timestamp: Optional[str] = None
+        self._broker_cash_timestamp: Optional[str] = None
         self._release_refusals: list[dict] = []
+        self._idempotency_lock = threading.RLock()
+        self._submitted_payload_digests: dict[str, str] = {}
+        self._in_flight_idempotency_keys: dict[str, str] = {}
+        self._order_broker_ids: dict[str, BrokerOrderId] = {}
+        self._idempotency_replay_failed: bool = False
+        self._submit_tls = threading.local()
+
+        self._restore_idempotency_state()
+        self._restore_order_states()
 
 
     def _restore_order_states(self) -> None:
@@ -288,9 +334,55 @@ class PaperTradingEngine:
             if target is not None:
                 self.order_states[order_id].reset_to(target)
 
+    def _restore_certificate_nonces(self) -> None:
+        """Restore one-use nonce state from durable order-submission events."""
+        try:
+            events = self._event_store.replay_by_type("OrderSubmitted")
+        except Exception as exc:
+            if self.logger:
+                self.logger.error("engine", f"Failed to replay certificate nonce events: {exc}")
+            self.trigger_kill_switch(reason="certificate_nonce_replay_failed")
+            return
+        for event in events:
+            try:
+                event_payload = json.loads(event.payload)
+                if not isinstance(event_payload, dict):
+                    raise ValueError("OrderSubmitted payload must be an object")
+                nonce = event_payload.get("certificate_nonce")
+            except Exception as exc:
+                if self.logger:
+                    self.logger.error("engine", f"Malformed OrderSubmitted nonce payload: {exc}")
+                self.trigger_kill_switch(reason="certificate_nonce_replay_failed")
+                return
+            if nonce is not None and (not isinstance(nonce, str) or not nonce):
+                if self.logger:
+                    self.logger.error("engine", "Malformed OrderSubmitted certificate nonce")
+                self.trigger_kill_switch(reason="certificate_nonce_replay_failed")
+                return
+            if isinstance(nonce, str) and nonce:
+                with self._cert_nonce_lock:
+                    self._seen_cert_nonces.add(nonce)
+
     def start(self, sync_from_broker: bool = False) -> Session:
-        self._session = self.adapter.authenticate()
+        # Dry-run mode: no adapter → no broker contact, create a synthetic session.
+        if self.adapter is None:
+            import uuid
+            from titan.execution._broker_types import AdapterSessionState
+            session_id = str(uuid.uuid4())
+            created_at = datetime.now(timezone.utc).isoformat()
+            self._session = type('Session', (), dict(
+                session_id=session_id,
+                state=AdapterSessionState.DISCONNECTED,
+                created_at=created_at,
+            ))()
+            if self.logger:
+                self.logger.info("engine", "Session started (dry-run, no adapter)",
+                                 payload={"account_id": self.config.account_id,
+                                          "state_loaded": "n/a"})
+        else:
+            self._session = self.adapter.authenticate()
         loaded = self._replay_state_from_events() or self._load_state()
+        self._restore_certificate_nonces()
         self._restore_order_states()
         # P0 U1/T8: resolve orders persisted non-terminally by a crash — the
         # broker is queried by idempotency key; nothing is resent or guessed.
@@ -317,21 +409,31 @@ class PaperTradingEngine:
             self._stop_event.wait(1.0)
 
     def _sync_from_broker(self) -> None:
+        self._broker_positions_verified = False
+        self._broker_cash_verified = False
+        self._broker_positions_timestamp = None
+        self._broker_cash_timestamp = None
         broker_cash = None
         broker_positions = []
         snapshot_fetch_failed = False
         try:
             bal = self.adapter.holdings(self.config.account_id)
             broker_cash = bal.cash
+            self._broker_cash_verified = True
+            self._broker_cash_timestamp = getattr(bal, "timestamp", None)
         except Exception as exc:
             snapshot_fetch_failed = True
+            self._broker_cash_verified = False
             if self.logger:
                 self.logger.warning("engine", f"Startup sync: holdings fetch failed: {exc}")
         try:
             pos_snap = self.adapter.positions(self.config.account_id)
             broker_positions = pos_snap.positions
+            self._broker_positions_verified = True
+            self._broker_positions_timestamp = getattr(pos_snap, "timestamp", None)
         except Exception as exc:
             snapshot_fetch_failed = True
+            self._broker_positions_verified = False
             if self.logger:
                 self.logger.warning("engine", f"Startup sync: position fetch failed: {exc}")
 
@@ -356,7 +458,222 @@ class PaperTradingEngine:
                 price=Money(entry_price, self.config.currency),
             )
 
+    def _restore_idempotency_state(self) -> None:
+        """Restore persisted (client_order_id -> intent_payload_digest) mappings."""
+        try:
+            submitted_events = self._event_store.replay_by_type("OrderSubmitted")
+        except Exception as exc:
+            self._idempotency_replay_failed = True
+            if self.logger:
+                self.logger.error("engine", f"Failed to replay OrderSubmitted events: {exc}")
+            self.trigger_kill_switch(reason="order_idempotency_replay_failed")
+            return
+
+        restored_digests: dict[str, str] = {}
+        for event in submitted_events:
+            try:
+                payload = json.loads(event.payload)
+                if not isinstance(payload, dict):
+                    raise ValueError("OrderSubmitted payload must be an object")
+            except Exception as exc:
+                self._idempotency_replay_failed = True
+                if self.logger:
+                    self.logger.error("engine", f"Malformed OrderSubmitted payload: {exc}")
+                self.trigger_kill_switch(reason="order_idempotency_replay_failed")
+                return
+
+            coid = payload.get("client_order_id")
+            digest = payload.get("intent_payload_digest")
+            if digest is not None:
+                if (
+                    not isinstance(coid, str)
+                    or not coid
+                    or not isinstance(digest, str)
+                    or len(digest) != 64
+                    or any(ch not in "0123456789abcdef" for ch in digest)
+                ):
+                    self._idempotency_replay_failed = True
+                    if self.logger:
+                        self.logger.error("engine", "Malformed OrderSubmitted idempotency metadata")
+                    self.trigger_kill_switch(reason="order_idempotency_replay_failed")
+                    return
+                existing = restored_digests.get(coid)
+                if existing is not None and not hmac.compare_digest(existing, digest):
+                    self._idempotency_replay_failed = True
+                    if self.logger:
+                        self.logger.error(
+                            "engine",
+                            f"Conflicting OrderSubmitted payload digests for {coid}",
+                        )
+                    self.trigger_kill_switch(reason="order_idempotency_conflict_on_replay")
+                    return
+                restored_digests[coid] = digest
+
+        restored_broker_ids: dict[str, BrokerOrderId] = {}
+        try:
+            ack_events = self._event_store.replay_by_type("OrderAcknowledged")
+        except Exception:
+            ack_events = []
+        for event in ack_events:
+            try:
+                payload = json.loads(event.payload)
+                if not isinstance(payload, dict):
+                    continue
+                coid = payload.get("client_order_id")
+                bid = payload.get("broker_order_id")
+                if isinstance(coid, str) and coid and isinstance(bid, str) and bid:
+                    restored_broker_ids[coid] = BrokerOrderId(id=bid)
+            except Exception:
+                continue
+
+        with self._idempotency_lock:
+            self._submitted_payload_digests.update(restored_digests)
+            self._order_broker_ids.update(restored_broker_ids)
+
+    def _derive_client_order_id(self, intent: TradeIntent, correlation_id: str) -> str:
+        prefix = self.config.client_order_prefix or ""
+        if correlation_id:
+            key_material = json.dumps(
+                [
+                    str(correlation_id),
+                    str(intent.strategy_id),
+                    str(intent.account_id),
+                    str(intent.instrument_id),
+                    str(intent.side).upper(),
+                ],
+                separators=(",", ":"),
+            ).encode("utf-8")
+            digest = hashlib.sha256(key_material).hexdigest()
+            max_digest_len = max(8, 48 - len(prefix))
+            digest_slice = digest[: min(24, max_digest_len)]
+            return f"{prefix}{digest_slice}"[:48]
+        with self._idempotency_lock:
+            self._intent_counter += 1
+            counter = self._intent_counter
+        ts = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
+        return f"{prefix}{ts}-{counter}"
+
+    @staticmethod
+    def _intent_payload_digest(intent: TradeIntent) -> str:
+        trailing = getattr(intent, "trailing", None)
+        if trailing is not None:
+            if isinstance(trailing, dict):
+                trailing_val = {
+                    "activation_distance": str(trailing.get("activation_distance", "")),
+                    "trail_distance": str(trailing.get("trail_distance", "")),
+                }
+            else:
+                trailing_val = {
+                    "activation_distance": str(trailing.activation_distance),
+                    "trail_distance": str(trailing.trail_distance),
+                }
+        else:
+            trailing_val = None
+        canonical = {
+            "strategy_id": str(intent.strategy_id),
+            "strategy_package_digest": str(intent.strategy_package_digest),
+            "account_id": str(intent.account_id),
+            "instrument_id": str(intent.instrument_id),
+            "side": str(intent.side).upper(),
+            "quantity": str(intent.quantity),
+            "order_type": str(intent.order_type).upper(),
+            "time_in_force": str(intent.time_in_force).upper(),
+            "price": str(intent.price) if getattr(intent, "price", None) is not None else None,
+            "stop_price": str(intent.stop_price) if getattr(intent, "stop_price", None) is not None else None,
+            "take_profit_price": (
+                str(intent.take_profit_price)
+                if getattr(intent, "take_profit_price", None) is not None
+                else None
+            ),
+            "trailing": trailing_val,
+        }
+        return hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _record_idempotency_conflict(
+        self,
+        intent: TradeIntent,
+        *,
+        correlation_id: str,
+        client_order_id: str,
+        expected_digest: str,
+        actual_digest: str,
+    ) -> OrderResult:
+        instr_str = str(intent.instrument_id)
+        corr_uuid = correlation_id if _is_uuid(correlation_id) else str(uuid.uuid4())
+        self._event_store.append(EventEnvelope(
+            "OrderIdempotencyConflict",
+            "Execution",
+            client_order_id,
+            "titan_python",
+            json.dumps({
+                "correlation_id": str(correlation_id),
+                "client_order_id": client_order_id,
+                "expected_digest": expected_digest,
+                "actual_digest": actual_digest,
+                "instrument_id": instr_str,
+                "strategy_id": str(intent.strategy_id),
+            }),
+            correlation_id=corr_uuid,
+        ))
+        self.rejections_by_instrument[instr_str] += 1
+        intents_rejected.inc()
+        orders_rejected.inc()
+        reason = (
+            f"Idempotency conflict for client_order_id {client_order_id}: "
+            "payload digest mismatch"
+        )
+        if self.logger:
+            self.logger.warning(
+                "engine",
+                reason,
+                correlation_id=correlation_id,
+                payload={"client_order_id": client_order_id, "instrument_id": instr_str},
+            )
+        return OrderResult(accepted=False, rejection_reason=reason)
+
+    def _deduplicated_order_result(
+        self, intent: TradeIntent, *, client_order_id: str
+    ) -> OrderResult:
+        with self._lock:
+            sm = self.order_states.get(client_order_id)
+            state = sm.current if sm is not None else OrderState.Unknown
+        if state in (
+            OrderState.Acknowledged,
+            OrderState.PartiallyFilled,
+            OrderState.Filled,
+        ):
+            return OrderResult(
+                accepted=True,
+                broker_order_id=self._order_broker_ids.get(client_order_id),
+                fills=[],
+                position=self.portfolio.get_position(str(intent.instrument_id)),
+                cash_balance=self.portfolio.get_cash_balance(),
+            )
+        if state in (
+            OrderState.Rejected,
+            OrderState.Cancelled,
+            OrderState.Expired,
+        ):
+            return OrderResult(
+                accepted=False,
+                rejection_reason=(
+                    f"Duplicate submission suppressed for terminal order "
+                    f"{client_order_id} (state={state})"
+                ),
+            )
+        return OrderResult(
+            accepted=False,
+            rejection_reason=(
+                f"Order {client_order_id} already exists with unresolved state "
+                f"{state}; never resending"
+            ),
+            ambiguous=True,
+        )
+
     def _replay_state_from_events(self) -> bool:
+        self._restore_idempotency_state()
         try:
             all_events = self._event_store.replay_all()
         except Exception:
@@ -438,6 +755,8 @@ class PaperTradingEngine:
         return has_position_data
 
     def _build_state_dict(self) -> dict:
+        with self._cert_nonce_lock:
+            cert_nonce_state = sorted(self._seen_cert_nonces)
         return {
             "version": 1,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -465,8 +784,9 @@ class PaperTradingEngine:
             },
             "intent_counter": self._intent_counter,
             "last_prices": dict(self._last_prices),
-            "order_count": self.adapter.save_order_count_state(),
-            "cert_nonces": sorted(self._seen_cert_nonces),
+            "order_count": (self.adapter.save_order_count_state()
+                            if hasattr(self.adapter, "save_order_count_state") else None),
+            "cert_nonces": cert_nonce_state,
         }
 
     def _append_state_snapshot(self) -> None:
@@ -517,7 +837,8 @@ class PaperTradingEngine:
         oc = state.get("order_count")
         if oc is not None:
             if isinstance(oc, dict):
-                self.adapter.restore_order_count_state(oc)
+                if hasattr(self.adapter, "restore_order_count_state"):
+                    self.adapter.restore_order_count_state(oc)
             else:
                 if self.logger:
                     self.logger.error("engine", "Corrupt order_count state — halting routing")
@@ -586,10 +907,11 @@ class PaperTradingEngine:
             self._stop_event.set()
             self._poller_thread.join(timeout=2.0)
         self._save_state()
-        try:
-            self.adapter.heartbeat()
-        except Exception:
-            pass
+        if self.adapter is not None:
+            try:
+                self.adapter.heartbeat()
+            except Exception:
+                pass
         self._session = None
         if self.logger:
             self.logger.info("engine", "Session stopped")
@@ -609,6 +931,11 @@ class PaperTradingEngine:
         force=True to bypass the short TTL cache (used by the release gate's
         TOCTOU re-check so it reads live state, not a cached verdict).
         """
+        # Dry-run mode: no adapter = no broker contact, treat as healthy
+        # so the pipeline can evaluate certificates and risk gates without
+        # requiring a live broker connection.
+        if self.adapter is None:
+            return True
         now = time.monotonic()
         if not force and self._health_cache and (now - self._health_cache[0]) < self._health_cache_ttl:
             return self._health_cache[1]
@@ -669,6 +996,44 @@ class PaperTradingEngine:
             "instrument": str(intent.instrument_id),
             "account": str(intent.account_id),
         }
+
+    def _record_certificate_rejection(
+        self, intent: TradeIntent, correlation_id: str, reason_code: str
+    ) -> None:
+        """Persist a reason-coded certificate rejection before failing closed.
+
+        Never calls the broker adapter. The certificate_ref itself is
+        deliberately excluded from the payload — it is untrusted input and
+        must not be written to the durable audit trail. The envelope's
+        correlation_id is set explicitly so the durable record is addressable
+        by the caller's deterministic rebalance cycle correlation ID.
+        """
+        canonical_intent = json.loads(intent.to_json())
+        canonical_intent.pop("certificate_ref", None)
+        intent_digest = hashlib.sha256(
+            json.dumps(canonical_intent, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        corr = correlation_id or ""
+        # Keep the rejection event's correlation UUID-valid: a caller-supplied
+        # correlation ID that is missing or not a parseable UUID is replaced
+        # with a fresh one so the durable record is always addressable by UUID.
+        # A valid caller correlation ID (e.g. a deterministic rebalance cycle
+        # ID) is preserved so rejection and submission stay correlated.
+        if not _is_uuid(corr):
+            corr = str(uuid.uuid4())
+        self._event_store.append(EventEnvelope(
+            "CertificateRejected", "Execution", corr, "titan_python",
+            json.dumps({
+                "reason_code": reason_code,
+                "correlation_id": corr,
+                "instrument_id": str(intent.instrument_id),
+                "strategy_id": str(intent.strategy_id),
+                "account_id": str(intent.account_id),
+                "intent_digest": intent_digest,
+            }),
+            correlation_id=corr,
+        ))
+        certificate_rejections.inc(tags={"reason_code": reason_code})
 
     # ------------------------------------------------------------------
     # Authoritative fill accounting (P0 U4/R1/C4).
@@ -1003,70 +1368,220 @@ class PaperTradingEngine:
             self.trigger_kill_switch(reason="unresolved_orders_at_startup")
 
     def submit_intent(self, intent: TradeIntent, *, correlation_id: str = "") -> OrderResult:
+        """Verify one signed intent, then submit it through the canonical core."""
+        cert_nonce = self.validate_intent_certificate(
+            intent, correlation_id=correlation_id
+        )
+        if cert_nonce:
+            self._reserve_certificate_nonce(intent, correlation_id, cert_nonce)
+        self._submit_tls.reached_broker_boundary = True
+        try:
+            return self._submit_intent_core(
+                intent, correlation_id=correlation_id, cert_nonce=cert_nonce
+            )
+        except Exception:
+            # An unexpected exception may follow a broker side effect. Burn the
+            # single-use nonce conservatively if we reached the submission boundary.
+            if cert_nonce and getattr(self._submit_tls, "reached_broker_boundary", True):
+                self._consume_certificate_nonce(cert_nonce)
+                try:
+                    self._save_state()
+                except Exception:
+                    pass
+            raise
+        finally:
+            self._submit_tls.reached_broker_boundary = True
+            if cert_nonce:
+                with self._cert_nonce_lock:
+                    self._reserved_cert_nonces.discard(cert_nonce)
+
+    def _reserve_certificate_nonce(
+        self, intent: TradeIntent, correlation_id: str, nonce: Optional[str]
+    ) -> None:
+        """Atomically reserve a single-use certificate for one submit attempt."""
+        if not nonce:
+            return
+        with self._cert_nonce_lock:
+            if nonce in self._seen_cert_nonces or nonce in self._reserved_cert_nonces:
+                self._record_certificate_rejection(
+                    intent, correlation_id, "CERTIFICATE_NONCE_REPLAYED"
+                )
+                raise ValueError("Certificate nonce replayed or concurrently reserved.")
+            self._reserved_cert_nonces.add(nonce)
+
+    def _consume_certificate_nonce(self, nonce: Optional[str]) -> None:
+        if not nonce:
+            return
+        with self._cert_nonce_lock:
+            self._seen_cert_nonces.add(nonce)
+
+    def validate_intent_batch(
+        self,
+        intents: list[TradeIntent] | tuple[TradeIntent, ...],
+        *,
+        correlation_id: str = "",
+    ) -> None:
+        """Read-only certificate preflight; never consumes nonces or routes.
+
+        Certificate and scope failures are durably recorded by the same
+        verifier used by ``submit_intent``. The method only catches errors to
+        identify duplicate single-use nonces within this proposed batch.
+        """
+        seen_nonces: set[str] = set()
+        first_error: Optional[ValueError] = None
+        for intent in intents:
+            try:
+                nonce = self.validate_intent_certificate(
+                    intent, correlation_id=correlation_id
+                )
+            except ValueError as exc:
+                if first_error is None:
+                    first_error = exc
+                continue
+            if nonce and nonce in seen_nonces:
+                self._record_certificate_rejection(
+                    intent, correlation_id, "CERTIFICATE_NONCE_REPLAYED"
+                )
+                if first_error is None:
+                    first_error = ValueError("Certificate nonce reused within batch.")
+                continue
+            if nonce:
+                seen_nonces.add(nonce)
+        if first_error is not None:
+            raise first_error
+
+    def validate_intent_certificate(
+        self, intent: TradeIntent, *, correlation_id: str = ""
+    ) -> Optional[str]:
+        """Verify signature, package provenance, scope, and nonce without routing.
+
+        This preflight does not authorize an order and does not consume a
+        single-use nonce. ``submit_intent`` always calls it again immediately
+        before risk admission and adapter routing.
+        """
         if getattr(intent, "producer_kind", "") == "shadow" or "shadow" in str(getattr(intent, "strategy_id", "")).lower():
             raise ValueError("Shadow intents are strictly forbidden in the execution engine.")
             
         cert_json = getattr(intent, "certificate_ref", None)
         if not cert_json:
+            self._record_certificate_rejection(intent, correlation_id, "CERTIFICATE_MISSING")
             raise ValueError("Missing execution certificate (certificate_ref is None). Unauthorized intent.")
 
         try:
             cert_data = json.loads(cert_json)
             cert = Certificate(**cert_data)
             self.certificate_registry.verify(cert)
+            cert_nonce = getattr(cert, "nonce", None)
+            if cert_nonce is not None and (
+                not isinstance(cert_nonce, str) or not cert_nonce
+            ):
+                raise ValueError("Invalid certificate nonce")
         except Exception as e:
+            self._record_certificate_rejection(intent, correlation_id, "CERTIFICATE_INVALID")
             raise ValueError(f"Execution certificate verification failed: {str(e)}")
+
+        # A valid signature is not sufficient if it authorizes another package
+        # (or does not bind a package at all). The resolver supplies the
+        # manifest digest; only the signed equality check grants provenance.
+        cert_digest = getattr(cert, "content_digest", None)
+        intent_digest = getattr(intent, "strategy_package_digest", None)
+        if (
+            not isinstance(cert_digest, str)
+            or not isinstance(intent_digest, str)
+            or len(cert_digest) != 64
+            or len(intent_digest) != 64
+            or any(char not in "0123456789abcdef" for char in cert_digest)
+            or any(char not in "0123456789abcdef" for char in intent_digest)
+            or not hmac.compare_digest(cert_digest, intent_digest)
+        ):
+            self._record_certificate_rejection(
+                intent, correlation_id, "CERTIFICATE_PROVENANCE_MISMATCH"
+            )
+            raise ValueError(
+                "Execution certificate package digest is missing, invalid, or mismatched."
+            )
 
         # P0 A1: a promotion certificate authorizes a bounded execution SCOPE,
         # not merely a strategy identity. The signature already covers
         # strategy_id/expiry/digest/parameters; here we bind the actual intent
         # to that scope. Any mismatch is a hard rejection.
+        def reject_certificate_scope(reason_code: str, message: str) -> None:
+            self._record_certificate_rejection(intent, correlation_id, reason_code)
+            raise ValueError(message)
+
         if str(cert.strategy_id) != str(intent.strategy_id):
-            raise ValueError(
+            reject_certificate_scope(
+                "CERTIFICATE_STRATEGY_MISMATCH",
                 f"Certificate scope violation: strategy mismatch "
-                f"(cert={cert.strategy_id}, intent={intent.strategy_id})")
+                f"(cert={cert.strategy_id}, intent={intent.strategy_id})",
+            )
         scope = cert.parameters or {}
         missing = [k for k in ("instrument", "side", "max_quantity", "account")
                    if k not in scope]
         if missing:
-            raise ValueError(
+            reject_certificate_scope(
+                "CERTIFICATE_SCOPE_INCOMPLETE",
                 f"Certificate scope incomplete (missing: {missing}) — unauthorized intent")
         if str(intent.instrument_id) != str(scope["instrument"]):
-            raise ValueError(
+            reject_certificate_scope(
+                "CERTIFICATE_INSTRUMENT_MISMATCH",
                 f"Certificate scope violation: instrument mismatch "
-                f"(cert={scope['instrument']}, intent={intent.instrument_id})")
+                f"(cert={scope['instrument']}, intent={intent.instrument_id})",
+            )
         allowed_side = str(scope["side"]).upper()
         intent_side = str(intent.side).upper()
         if allowed_side not in ("BOTH", "ANY") and intent_side != allowed_side:
-            raise ValueError(
+            reject_certificate_scope(
+                "CERTIFICATE_SIDE_MISMATCH",
                 f"Certificate scope violation: side mismatch "
-                f"(cert={allowed_side}, intent={intent_side})")
+                f"(cert={allowed_side}, intent={intent_side})",
+            )
         try:
-            if int(str(intent.quantity)) > int(str(scope["max_quantity"])):
-                raise ValueError(
-                    f"Certificate scope violation: quantity {intent.quantity} exceeds "
-                    f"max_quantity {scope['max_quantity']}")
-        except (TypeError, ValueError) as e:
-            if "scope violation" in str(e):
-                raise
-            raise ValueError(
-                f"Certificate scope invalid: max_quantity={scope['max_quantity']!r}") from e
+            max_quantity = int(str(scope["max_quantity"]))
+            intent_quantity = int(str(intent.quantity))
+        except (TypeError, ValueError):
+            reject_certificate_scope(
+                "CERTIFICATE_SCOPE_INVALID",
+                f"Certificate scope invalid: max_quantity={scope['max_quantity']!r}",
+            )
+        if intent_quantity > max_quantity:
+            reject_certificate_scope(
+                "CERTIFICATE_QUANTITY_EXCEEDED",
+                f"Certificate scope violation: quantity {intent.quantity} exceeds "
+                f"max_quantity {scope['max_quantity']}",
+            )
         if str(intent.account_id) != str(scope["account"]):
-            raise ValueError(
+            reject_certificate_scope(
+                "CERTIFICATE_ACCOUNT_MISMATCH",
                 f"Certificate scope violation: account mismatch "
-                f"(cert={scope['account']}, intent={intent.account_id})")
+                f"(cert={scope['account']}, intent={intent.account_id})",
+            )
         if "order_types" in scope:
+            if not isinstance(scope["order_types"], (list, tuple)):
+                reject_certificate_scope(
+                    "CERTIFICATE_SCOPE_INVALID",
+                    "Certificate scope invalid: order_types must be a list",
+                )
             allowed_types = [str(t).upper() for t in scope["order_types"]]
             if str(intent.order_type).upper() not in allowed_types:
-                raise ValueError(
+                reject_certificate_scope(
+                    "CERTIFICATE_ORDER_TYPE_MISMATCH",
                     f"Certificate scope violation: order_type "
-                    f"{intent.order_type} not in {allowed_types}")
+                    f"{intent.order_type} not in {allowed_types}",
+                )
         if getattr(cert, "nonce", None):
-            if cert.nonce in self._seen_cert_nonces:
-                raise ValueError("Certificate nonce replayed — unauthorized intent")
+            with self._cert_nonce_lock:
+                nonce_unavailable = (
+                    cert.nonce in self._seen_cert_nonces
+                    or cert.nonce in self._reserved_cert_nonces
+                )
+            if nonce_unavailable:
+                reject_certificate_scope(
+                    "CERTIFICATE_NONCE_REPLAYED",
+                    "Certificate nonce replayed or concurrently reserved — unauthorized intent",
+                )
 
-        return self._submit_intent_core(intent, correlation_id=correlation_id,
-                                        cert_nonce=getattr(cert, "nonce", None))
+        return cert_nonce
 
     def submit_replay_intent(self, intent: TradeIntent, *, correlation_id: str = "") -> OrderResult:
         """Historical-replay entry point (ADR-035): no promotion certificate required.
@@ -1089,8 +1604,106 @@ class PaperTradingEngine:
 
     def _submit_intent_core(self, intent: TradeIntent, *, correlation_id: str = "",
                             cert_nonce: Optional[str] = None) -> OrderResult:
+        self._submit_tls.reached_broker_boundary = False
         instr_str = str(intent.instrument_id)
         self.intents_by_instrument[instr_str] += 1
+
+        if self._idempotency_replay_failed:
+            self.rejections_by_instrument[instr_str] += 1
+            intents_rejected.inc()
+            orders_rejected.inc()
+            return OrderResult(
+                accepted=False,
+                rejection_reason="Order idempotency replay failed — routing blocked",
+            )
+
+        payload_digest = self._intent_payload_digest(intent)
+        client_order_id: Optional[str] = None
+        reserved_in_flight = False
+
+        if correlation_id:
+            client_order_id = self._derive_client_order_id(intent, correlation_id)
+            with self._idempotency_lock:
+                existing_digest = self._submitted_payload_digests.get(client_order_id)
+                in_flight_digest = self._in_flight_idempotency_keys.get(client_order_id)
+
+                if existing_digest is not None:
+                    if not hmac.compare_digest(existing_digest, payload_digest):
+                        return self._record_idempotency_conflict(
+                            intent,
+                            correlation_id=correlation_id,
+                            client_order_id=client_order_id,
+                            expected_digest=existing_digest,
+                            actual_digest=payload_digest,
+                        )
+                    return self._deduplicated_order_result(
+                        intent, client_order_id=client_order_id
+                    )
+
+                if in_flight_digest is not None:
+                    if not hmac.compare_digest(in_flight_digest, payload_digest):
+                        return self._record_idempotency_conflict(
+                            intent,
+                            correlation_id=correlation_id,
+                            client_order_id=client_order_id,
+                            expected_digest=in_flight_digest,
+                            actual_digest=payload_digest,
+                        )
+                    return OrderResult(
+                        accepted=False,
+                        rejection_reason=(
+                            f"Order {client_order_id} is currently in flight; never resending"
+                        ),
+                        ambiguous=True,
+                    )
+
+                self._in_flight_idempotency_keys[client_order_id] = payload_digest
+                reserved_in_flight = True
+
+        try:
+            return self._execute_submit_pipeline(
+                intent,
+                correlation_id=correlation_id,
+                cert_nonce=cert_nonce,
+                client_order_id=client_order_id,
+                payload_digest=payload_digest,
+            )
+        finally:
+            if reserved_in_flight and client_order_id is not None:
+                with self._idempotency_lock:
+                    self._in_flight_idempotency_keys.pop(client_order_id, None)
+
+    def _execute_submit_pipeline(
+        self,
+        intent: TradeIntent,
+        *,
+        correlation_id: str = "",
+        cert_nonce: Optional[str] = None,
+        client_order_id: Optional[str] = None,
+        payload_digest: Optional[str] = None,
+    ) -> OrderResult:
+        instr_str = str(intent.instrument_id)
+        if payload_digest is None:
+            payload_digest = self._intent_payload_digest(intent)
+
+        if self.config.broker_truth_max_age_seconds is not None:
+            freshness = self.broker_truth_freshness()
+            if not freshness.fresh:
+                self.rejections_by_instrument[instr_str] += 1
+                intents_rejected.inc()
+                reason = "Broker truth freshness gate: " + ", ".join(
+                    freshness.reason_codes
+                )
+                for reason_code in freshness.reason_codes:
+                    broker_truth_freshness_rejections.inc(
+                        tags={"reason_code": reason_code}
+                    )
+                if self.logger:
+                    self.logger.warning(
+                        "engine", f"{intent.side} rejected — {reason}",
+                        correlation_id=correlation_id,
+                    )
+                return OrderResult(accepted=False, rejection_reason=reason)
 
         with self._lock:
             if not self._check_adapter_health():
@@ -1205,9 +1818,8 @@ class PaperTradingEngine:
                 rejection_reason="TWAP disabled (execution-integrity freeze)",
             )
 
-        self._intent_counter += 1
-        ts = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
-        client_order_id = f"{self.config.client_order_prefix}{ts}-{self._intent_counter}"
+        if client_order_id is None:
+            client_order_id = self._derive_client_order_id(intent, "")
 
         approved = ApprovedOrderIntent(
             risk_decision_id=str(uuid.uuid4()),
@@ -1247,16 +1859,29 @@ class PaperTradingEngine:
         sm.persist_transition(self._event_store, client_order_id, OrderState.Validated, OrderState.Submitted, "order_submitted_to_broker")
         self.order_states[client_order_id] = sm
 
+        # The event is durable before the adapter call. Persisting the nonce and
+        # payload digest in this record makes restart recovery and idempotent
+        # deduplication fail closed even if the process exits before ack.
+        envelope_corr = correlation_id if _is_uuid(correlation_id) else None
         self._event_store.append(EventEnvelope(
             "OrderSubmitted", "Execution", client_order_id, "titan_python",
             json.dumps({
                 "client_order_id": client_order_id,
+                "correlation_id": correlation_id,
+                "intent_payload_digest": payload_digest,
                 "instrument_id": str(intent.instrument_id),
                 "side": str(intent.side),
                 "quantity": str(intent.quantity),
                 "price": str(intent.price) if intent.price else "0",
+                "certificate_nonce": cert_nonce,
             }),
+            correlation_id=envelope_corr,
         ))
+        self._submit_tls.reached_broker_boundary = True
+        if cert_nonce:
+            self._consume_certificate_nonce(cert_nonce)
+        with self._idempotency_lock:
+            self._submitted_payload_digests[client_order_id] = payload_digest
 
         orders_submitted.inc()
 
@@ -1291,9 +1916,11 @@ class PaperTradingEngine:
             if not self.risk_gate.kill_switch.blocks_routing():
                 self.trigger_kill_switch(reason="broker_outcome_unknown")
             self._resolve_unknown_order(client_order_id)
+            self._save_state()
             return OrderResult(
                 accepted=False,
                 rejection_reason=f"Broker outcome UNKNOWN (order parked, not resent): {e}",
+                ambiguous=True,
             )
         if not acknowledgement.accepted:
             self.rejections_by_instrument[instr_str] += 1
@@ -1310,6 +1937,9 @@ class PaperTradingEngine:
             )
 
         broker_id = acknowledgement.broker_order_id
+        if broker_id is not None:
+            with self._idempotency_lock:
+                self._order_broker_ids[client_order_id] = broker_id
         self.circuit_breaker.record_success()
         fills: list[BrokerFill] = []
         with self._lock:
@@ -1349,10 +1979,6 @@ class PaperTradingEngine:
                     price_is_cumulative_avg=acknowledgement.fill_price_is_cumulative_avg)
                 if applied is not None:
                     fills.append(applied)
-
-        # Consume the certificate nonce ONLY on a broker-accepted order.
-        if cert_nonce:
-            self._seen_cert_nonces.add(cert_nonce)
 
         self._save_state()
         if self.logger:
@@ -1469,12 +2095,15 @@ class PaperTradingEngine:
         with self._lock:
             self._broker_positions_verified = False
             self._broker_cash_verified = False
+            self._broker_positions_timestamp = None
+            self._broker_cash_timestamp = None
             broker_positions = []
             positions_unavailable = False
             try:
                 pos_snapshot = self.adapter.positions(self.config.account_id)
                 broker_positions = pos_snapshot.positions
                 self._broker_positions_verified = True
+                self._broker_positions_timestamp = getattr(pos_snapshot, "timestamp", None)
             except Exception as e:
                 # One retry: transient API hiccups (TWS overload, reconnect window)
                 # must not halt a healthy session. A second failure fails closed —
@@ -1487,6 +2116,7 @@ class PaperTradingEngine:
                     pos_snapshot = self.adapter.positions(self.config.account_id)
                     broker_positions = pos_snapshot.positions
                     self._broker_positions_verified = True
+                    self._broker_positions_timestamp = getattr(pos_snapshot, "timestamp", None)
                 except Exception as e2:
                     # Two consecutive failures: likely the TWS "API wedge"
                     # (account queries stall while market data flows). Force a
@@ -1502,6 +2132,7 @@ class PaperTradingEngine:
                         pos_snapshot = self.adapter.positions(self.config.account_id)
                         broker_positions = pos_snapshot.positions
                         self._broker_positions_verified = True
+                        self._broker_positions_timestamp = getattr(pos_snapshot, "timestamp", None)
                     except Exception as e3:
                         positions_unavailable = True
                         if self.logger:
@@ -1512,6 +2143,7 @@ class PaperTradingEngine:
                 bal_snapshot = self.adapter.holdings(self.config.account_id)
                 broker_cash = bal_snapshot.cash
                 self._broker_cash_verified = True
+                self._broker_cash_timestamp = getattr(bal_snapshot, "timestamp", None)
             except Exception as e:
                 if self.logger:
                     self.logger.warning("engine", f"Reconcile: holdings fetch failed: {e}")
@@ -1556,6 +2188,64 @@ class PaperTradingEngine:
                                                   "drift_count": drift_count,
                                                   "severity": str(result.severity)})
             return result
+
+    def broker_truth_freshness(
+        self, *, now: Optional[datetime] = None
+    ) -> BrokerTruthFreshness:
+        """Return a fail-closed freshness verdict for the latest verified snapshots.
+
+        Snapshot timestamps must be timezone-aware ISO-8601 observation times.
+        Broker adapters currently timestamp account snapshots at retrieval, so
+        this bounds the age of the observation and does not claim vendor-native
+        source-data age.
+        """
+        maximum_age = self.config.broker_truth_max_age_seconds
+        if maximum_age is None:
+            return BrokerTruthFreshness(
+                None, None, ("broker_snapshot_age_policy_unconfigured",)
+            )
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None or current.utcoffset() is None:
+            raise ValueError("freshness comparison time must be timezone-aware")
+        current = current.astimezone(timezone.utc)
+
+        reasons: list[str] = []
+
+        def age_for(label: str, verified: bool, timestamp: Optional[str]) -> Optional[float]:
+            if not verified:
+                reasons.append(f"{label}_snapshot_unverified")
+                return None
+            if not isinstance(timestamp, str) or not timestamp.strip():
+                reasons.append(f"{label}_snapshot_timestamp_missing")
+                return None
+            try:
+                parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                reasons.append(f"{label}_snapshot_timestamp_invalid")
+                return None
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                reasons.append(f"{label}_snapshot_timestamp_invalid")
+                return None
+            age_seconds = (current - parsed.astimezone(timezone.utc)).total_seconds()
+            if age_seconds < 0:
+                reasons.append(f"{label}_snapshot_timestamp_in_future")
+            elif age_seconds > maximum_age:
+                reasons.append(f"{label}_snapshot_stale")
+            return age_seconds
+
+        with self._lock:
+            positions_age = age_for(
+                "positions", self._broker_positions_verified,
+                self._broker_positions_timestamp,
+            )
+            cash_age = age_for(
+                "cash", self._broker_cash_verified, self._broker_cash_timestamp
+            )
+        return BrokerTruthFreshness(
+            positions_age_seconds=positions_age,
+            cash_age_seconds=cash_age,
+            reason_codes=tuple(reasons),
+        )
 
     def status(self) -> EngineStatus:
         with self._lock:

@@ -1,8 +1,8 @@
 # Execution Specification
 
 > **Owner:** Execution Platform
-> **Status:** Active — Phase -1
-> **Last Review:** 2026-07-13
+> **Status:** Active — P2a paper-rebalance addendum accepted; base Phase -1 contract retained
+> **Last Review:** 2026-11-25
 > **Supersedes:** None
 > **Implemented in:** Phase C (core/src/ + platform/execution/)
 
@@ -94,3 +94,107 @@ See `FAILURE_MATRIX.md`:
 - Broker timeout (submit) → UNKNOWN → reconcile
 - Broker timeout (cancel) → UNKNOWN → reconcile
 - Broker disconnect → halt routing to adapter
+
+## Paper runner (P2a) health and failure behavior
+
+- Dry-run mode is strictly non-executable: it evaluates and prints proposals and
+  constructs neither a broker adapter nor a ``PaperTradingEngine``, so it never
+  reaches ``submit_intent`` or ``adapter.place_order`` — even when a certificate
+  reference is configured. Dry-run never labels proposals as authorized or
+  submitted; it reports ``planned_orders`` only.
+- Paper-execution mode constructs the adapter only through the canonical
+  adapter factory (``_canonical_alpaca_adapter``, or an injected factory), and
+  requires a non-empty durable ``state_path`` before any broker contact.
+- Paper mode requires a checked-in, versioned daily-rebalance package manifest
+  *before* adapter construction. The resolver verifies the manifest schema,
+  strategy ID, canonical digest, every listed file hash, and repository-bounded
+  paths. The manifest digest is provenance only; it does not authorize orders.
+  The runner does not accept caller-injected digest strings. Any missing,
+  malformed, changed, or wrong-strategy manifest fails closed before adapter
+  construction with ``PROVENANCE_BLOCKER``. ``StrategyRegistration.version``
+  is not a package digest.
+- The execution certificate must contain the same lowercase SHA-256 package
+  digest as ``TradeIntent.strategy_package_digest``. Missing, malformed, or
+  mismatched digest is durably rejected as
+  ``CERTIFICATE_PROVENANCE_MISMATCH`` before risk admission or adapter contact.
+- Each proposed executable intent must carry its own signed certificate
+  reference scoped to that intent. For a multi-order rebalance, the runner may
+  load ``TITAN_EXEC_CERT_REFS`` as a JSON object keyed by ``SYMBOL|SIDE``;
+  values are signed certificate objects. The legacy ``TITAN_EXEC_CERT_REF``
+  supports a one-intent cycle. The engine validates the full proposal batch
+  before the first submission, records the first invalid certificate durably,
+  and submits none when preflight fails. This preflight is read-only: it does
+  not consume nonces or authorize orders. ``submit_intent`` repeats signature,
+  digest, scope, expiry, and nonce checks immediately before risk admission. A
+  nonce-bearing certificate may reach at most one broker submission attempt.
+  When present, a certificate nonce must be a non-empty string; any other
+  value is invalid even when signed, and a malformed persisted certificate
+  nonce in an ``OrderSubmitted`` event triggers the persistent kill switch
+  during startup recovery. The nonce is reserved atomically and durably
+  consumed in ``OrderSubmitted`` before adapter contact; a definite broker
+  rejection or ambiguous response does not make that nonce reusable.
+  Rejections before the durable submission event leave it unused.
+- Batch certificate preflight prevents partial routing caused by an invalid or
+  out-of-scope certificate. Risk rejection, broker rejection, timeout, or
+  ambiguous outcome after submission begins can still leave an accepted
+  prefix of the rebalance working. The orchestrator halts on the first
+  exception or ambiguous outcome; it does not compensate or automatically
+  resend. Reconcile broker truth before any later cycle.
+- Paper mode requires an explicitly configured positive finite
+  ``TITAN_BROKER_TRUTH_MAX_AGE_SECONDS`` value before adapter construction.
+  After startup sync, the runner reconciles positions and cash and requires
+  timezone-aware, non-future snapshot timestamps within that age limit. The
+  engine rechecks this predicate on every submitted intent when the policy is
+  configured. Missing, malformed, stale, or future timestamps fail closed.
+  Current adapters timestamp snapshots when fetched; this proves the age of
+  the observation, not vendor-native source-data age.
+- Paper mode starts the engine with broker synchronization, then requires a
+  non-blocking routing state and fresh, verified broker positions *and* cash
+  after ``reconcile()``. Reconciliation runs before the persistent risk-state
+  check so it can provide evidence while halted. Missing, stale, or unverified
+  broker state, failed reconciliation, or a still-halted risk session stops the
+  cycle before strategy evaluation. Risk state is never initialized or released
+  automatically; an authorized operator must use the existing two-person gate.
+- An instrument-registration failure propagates out of the runner; it is never
+  swallowed, and teardown still runs.
+- Rebalance cycle correlation IDs are deterministic UUIDs of
+  account + strategy + trading date and remain identical across retries and
+  restarts for that cycle; a new trading date is a new cycle.
+- Strategy package provenance must be non-empty and verified before executable
+  intent creation; missing or mismatched digests fail closed without contacting
+  the engine or adapter.
+- Admission counts are observed, never assumed. ``orders_authorized`` counts the
+  proposals actually handed to the engine; ``orders_dispatched`` counts accepted
+  results. An ambiguous outcome (``OrderResult.ambiguous``, e.g. a broker submit
+  timeout) or an unexpected engine exception halts the cycle so no later
+  proposal is sent into a possibly open position. A documented pre-admission
+  rejection returned by the engine is recorded for that proposal. Any exception
+  from ``submit_intent`` halts the cycle: its type alone cannot prove that no
+  broker side effect occurred.
+- ``engine.stop()`` runs in a ``finally`` path after any successful
+  construction, including startup, data, registration, and routing failures.
+- Rollback disables automated submission and preserves event-store/risk files.
+
+## Paper rebalance integration (ADR-028; accepted 2026-11-24)
+
+- Strategy and rebalance code may create `TradeIntent` proposals only. They must not import the broker SDK or call `submit_order`/`place_order` directly.
+- A missing, malformed, invalid, expired, package-mismatched, nonce-replayed, or scope-mismatched execution certificate produces a durable `CertificateRejected` event with a reason code, correlation ID, strategy ID, instrument ID, and intent digest. Certificate material itself is never copied into the rejection event. The adapter is not called.
+- If the rejection event cannot be persisted, submission fails closed and the adapter is not called.
+- The caller supplies a deterministic rebalance cycle correlation ID. The execution engine derives `client_order_id` from that cycle ID and the canonical intent payload, persists the key and payload digest before adapter submission, and deduplicates the same key/payload across retries and restarts. A conflicting payload for an existing key is rejected durably. An `UNKNOWN` submission is reconciled by the same key and is never automatically resent.
+- Automated execution remains disabled unless a valid, non-revoked certificate is already available. This integration does not issue certificates or authorize live orders.
+
+## Rollback and monitoring
+
+- Rollback reverts the Task 2 code/spec change, preserves event-store and risk-state files, and leaves automated submission disabled. Re-arming requires broker reconciliation and separate human authorization.
+- Emit `execution.certificate_rejections` by reason code, `execution.broker_truth_freshness_rejections` by reason code, `execution.paper_runner_preflight_rejections` by reason code, `execution.orders_unknown`, adapter health/errors, kill-switch state, and reconciliation drift. Alert on any provenance/preflight rejection, any stale or unverifiable broker-truth rejection, any adapter call following certificate rejection, event-store write failure, unresolved `UNKNOWN` at recovery, or critical reconciliation drift; every condition blocks routing.
+- Freshness and preflight counters are process-local through the current in-memory metrics registry. Production alert delivery requires the owning process to export/scrape these metrics; the runner's blocking exception remains the immediate fail-closed signal.
+
+## P2a approval record
+
+- **Scope accepted:** paper-only daily equity rebalance through the canonical `PaperTradingEngine -> RiskGate -> AlpacaAdapter` boundary, including package-manifest verification, certificate/package digest binding, broker-truth freshness checks, and offline proposal-only reporting where the old dispatcher was removed from the shared orchestrator.
+- **Batch certificate semantics:** each order carries a separately scoped signed certificate reference; the read-only batch preflight does not consume a nonce, and per-order `submit_intent` verification remains authoritative. Single-use nonces are atomically reserved and durably consumed at the submission-attempt boundary. Partial execution after broker admission begins is possible and is handled by halt plus reconciliation.
+- **Known release blocker:** `PromotionCertificateRegistry` currently verifies signature and expiry but has no trusted revocation source. This implementation does not claim revocation checking or production readiness; certificate-backed paper execution must remain disabled until a revocation source and verification contract are accepted and wired.
+- **Authority:** the user recorded approval for both the Architecture Council and Risk Owner roles on 2026-11-24. This does not approve certificate issuance, risk-state initialization/release, live orders, or changes to the dashboard.
+- **Governing decision:** accepted ADR-028. No new execution authority or certificate-issuance behavior is introduced.
+- **Verification:** fake-adapter acceptance command is recorded in `docs/superpowers/plans/2026-11-23-live-trading-path-hardening.md`; all checks must pass before this paper path is considered ready for operator review.
+- **Rollback:** disable automated submission, preserve event-store/risk files, revert the P2a code/spec changes, and reconcile broker truth before any separately authorized re-arm.

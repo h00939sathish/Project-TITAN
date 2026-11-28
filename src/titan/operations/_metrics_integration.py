@@ -27,6 +27,13 @@ drawdown_fraction = _REGISTRY.gauge("drawdown_fraction")
 orders_submitted = _REGISTRY.counter("orders_submitted")
 orders_filled = _REGISTRY.counter("orders_filled")
 orders_rejected = _REGISTRY.counter("orders_rejected")
+certificate_rejections = _REGISTRY.counter("execution.certificate_rejections")
+broker_truth_freshness_rejections = _REGISTRY.counter(
+    "execution.broker_truth_freshness_rejections"
+)
+paper_runner_preflight_rejections = _REGISTRY.counter(
+    "execution.paper_runner_preflight_rejections"
+)
 orders_cancelled = _REGISTRY.counter("orders_cancelled")
 orders_unknown = _REGISTRY.counter("orders_unknown")
 order_latency_seconds = _REGISTRY.histogram("order_latency_seconds")

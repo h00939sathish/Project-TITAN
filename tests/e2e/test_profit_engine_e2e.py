@@ -209,7 +209,15 @@ class FakeRealtimeFeed:
         return (val, 100.0)
 
 
-def make_valid_certificate_json(strategy_id: str = "strat-e2e-1", **scope) -> str:
+E2E_PACKAGE_DIGEST = "abcdef0123456789" * 4
+
+
+def make_valid_certificate_json(
+    strategy_id: str = "strat-e2e-1",
+    *,
+    content_digest: str = E2E_PACKAGE_DIGEST,
+    **scope,
+) -> str:
     expires_at = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
     parameters = None
     if scope:
@@ -221,7 +229,7 @@ def make_valid_certificate_json(strategy_id: str = "strat-e2e-1", **scope) -> st
         TEST_CERT_PRIVKEY,
         strategy_id=strategy_id,
         expires_at=expires_at,
-        content_digest="abcdef0123456789" * 4,
+        content_digest=content_digest,
         parameters=parameters,
     )
     return json.dumps({
@@ -950,7 +958,7 @@ class TestTier3CrossFeatureCombinations:
 
         # 5. Attempt submission of uncertified intent -> Must be blocked with ValueError
         uncertified_intent = TradeIntent(
-            "fx-flow", "pkg-1", "paper-1", "EURUSD", "BUY", "1000", "LIMIT", "DAY", "1.0",
+            "fx-flow", E2E_PACKAGE_DIGEST, "paper-1", "EURUSD", "BUY", "1000", "LIMIT", "DAY", "1.0",
             datetime.now(timezone.utc).isoformat(), price="1.0850",
             certificate_ref=None,
         )
@@ -959,7 +967,7 @@ class TestTier3CrossFeatureCombinations:
 
         # 6. Valid certified intent -> Successfully passes gate and routes to adapter
         valid_intent = TradeIntent(
-            "fx-flow", "pkg-1", "paper-1", "EURUSD", "BUY", "1000", "LIMIT", "DAY", "1.0",
+            "fx-flow", E2E_PACKAGE_DIGEST, "paper-1", "EURUSD", "BUY", "1000", "LIMIT", "DAY", "1.0",
             datetime.now(timezone.utc).isoformat(), price="1.0850",
             certificate_ref=make_valid_certificate_json(
                 "fx-flow", instrument="EURUSD", side="BUY", max_quantity=1000,
@@ -991,7 +999,7 @@ class TestTier3CrossFeatureCombinations:
         # 3. Create Intent with Bracket Orders (Stop Loss + Take Profit + Trailing Stop)
         trailing_cfg = TrailingConfig("2.00", "1.00")
         intent = TradeIntent(
-            "bracket-strat", "pkg-1", "paper-1", "SPY", "BUY", "50", "LIMIT", "DAY", "1.0",
+            "bracket-strat", E2E_PACKAGE_DIGEST, "paper-1", "SPY", "BUY", "50", "LIMIT", "DAY", "1.0",
             datetime.now(timezone.utc).isoformat(),
             price="450.00",
             stop_price="445.00",
@@ -1037,7 +1045,7 @@ class TestTier3CrossFeatureCombinations:
 
         # 2. Attempt order submission while halted -> Blocked
         intent = TradeIntent(
-            "rec-strat", "pkg-1", "paper-1", "SPY", "BUY", "10", "LIMIT", "DAY", "1.0",
+            "rec-strat", E2E_PACKAGE_DIGEST, "paper-1", "SPY", "BUY", "10", "LIMIT", "DAY", "1.0",
             datetime.now(timezone.utc).isoformat(), price="450.00",
             certificate_ref=make_valid_certificate_json(
                 "rec-strat", instrument="SPY", side="BUY", max_quantity=10,
@@ -1221,7 +1229,7 @@ class TestTier4RealWorldScenarios:
             "alpha-e2e-strat", instrument="SPY", side="BUY", max_quantity=100,
             account="paper-acct-1")
         intent = TradeIntent(
-            "alpha-e2e-strat", "pkg-digest-1", "paper-acct-1", "SPY", "BUY", "100", "LIMIT", "DAY", "1.0",
+            "alpha-e2e-strat", E2E_PACKAGE_DIGEST, "paper-acct-1", "SPY", "BUY", "100", "LIMIT", "DAY", "1.0",
             datetime.now(timezone.utc).isoformat(), price="450.00",
             certificate_ref=cert_json,
         )

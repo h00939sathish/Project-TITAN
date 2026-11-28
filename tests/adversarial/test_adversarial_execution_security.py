@@ -30,6 +30,7 @@ Focus Areas:
 """
 
 import copy
+import hashlib
 import json
 import os
 import sqlite3
@@ -88,6 +89,7 @@ from titan.risk.session_initialization import (
 ADV_TEST_PRIVKEY = ed25519.Ed25519PrivateKey.from_private_bytes(b"TITAN_TEST_ED25519_KEY_32_BYTES!")
 ADV_TEST_PUBKEY_HEX = ADV_TEST_PRIVKEY.public_key().public_bytes_raw().hex()
 os.environ["TITAN_EXEC_PUBKEY"] = ADV_TEST_PUBKEY_HEX
+ADV_TEST_PACKAGE_DIGEST = hashlib.sha256(b"adversarial-test-package").hexdigest()
 
 
 # ─── Test Fixtures & Helpers ──────────────────────────────────────────────────
@@ -95,7 +97,7 @@ os.environ["TITAN_EXEC_PUBKEY"] = ADV_TEST_PUBKEY_HEX
 def make_valid_cert(
     strategy_id: str = "EQ-004",
     expires_in_hours: int = 24,
-    content_digest: str = "d41d8cd98f00b204e9800998ecf8427e",
+    content_digest: str = ADV_TEST_PACKAGE_DIGEST,
     parameters: Optional[dict] = None,
     priv_key: Any = ADV_TEST_PRIVKEY,
 ) -> Certificate:
@@ -136,7 +138,7 @@ def make_valid_intent(
         cert_json = make_valid_cert_json(strategy_id=strategy_id)
     return TradeIntent(
         strategy_id=strategy_id,
-        strategy_package_digest="pkg-digest-12345",
+        strategy_package_digest=ADV_TEST_PACKAGE_DIGEST,
         account_id=account_id,
         instrument_id=instrument_id,
         side=side,
@@ -747,12 +749,13 @@ class TestAdversarialFailClosedStateRecovery:
         scoped_cert = create_signed_certificate(
             ADV_TEST_PRIVKEY, strategy_id="EQ-004",
             expires_at="20991231T235959Z",
+            content_digest=ADV_TEST_PACKAGE_DIGEST,
             parameters=execution_scope_parameters(
                 instrument="AAPL", side="BUY", max_quantity=100,
                 account="PAPER_TEST_01"),
         )
         intent = TradeIntent(
-            strategy_id="EQ-004", strategy_package_digest="pkg",
+            strategy_id="EQ-004", strategy_package_digest=ADV_TEST_PACKAGE_DIGEST,
             account_id="PAPER_TEST_01", instrument_id="AAPL", side="BUY",
             quantity="100", order_type="LIMIT", time_in_force="DAY",
             risk_profile_version="1.0",
