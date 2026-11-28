@@ -34,6 +34,7 @@ Every `.spec.md` contains:
 | Broker.spec.md | Session lifecycle, auth, reconciliation | Phase C/E |
 | Replay.spec.md | Clock, determinism, fill models | Phase D |
 | CryptoResearch.spec.md | Research-only crypto market-structure discovery: ingestion, venue registry, cost simulator, preregistered screens | pending ADR-029 acceptance |
+| SleeveTelemetryAndDataProvenance.spec.md | Fail-closed PIT factor provenance, exploratory proxy separation, and truthful sleeve/tournament telemetry | accepted ADR-039 |
 
 ## Cross-cutting specs
 

@@ -54,8 +54,24 @@ def patched_runner(monkeypatch, tmp_path, prices_df):
     cache = tmp_path / "intraday_5m"
     cache.mkdir()
 
+    event_date = prices_df.index[5].strftime("%Y-%m-%d")
+    valid_events = pd.DataFrame([
+        {
+            "symbol": sym,
+            "effective_trade_date": event_date,
+            "sue_price_deflated": 0.05 - idx * 0.01,
+        }
+        for idx, sym in enumerate(SYMBOLS)
+    ])
+    events_path = tmp_path / "us_sp50_earnings_events_v1.parquet"
+    valid_events.to_parquet(events_path)
+    events_digest = hashlib.sha256(events_path.read_bytes()).hexdigest()
+    last_price_date = prices_df.index[-1].strftime("%Y-%m-%d")
+
     class _FakeManifest:
         universe = list(SYMBOLS)
+        coverage_to = last_price_date
+        checksums = {events_path.name: events_digest}
 
         @classmethod
         def load(cls, path):
@@ -63,7 +79,7 @@ def patched_runner(monkeypatch, tmp_path, prices_df):
 
     def _load_events(path):
         calls["events"] += 1
-        return None
+        return pd.read_parquet(path)
 
     def _build_universe(series_map, manifest):
         calls["universe"] += 1
@@ -71,12 +87,14 @@ def patched_runner(monkeypatch, tmp_path, prices_df):
 
     monkeypatch.setattr(runner, "EquitiesUniverseManifest", _FakeManifest)
     monkeypatch.setattr(runner, "CACHE_DIR", cache)
+    monkeypatch.setattr(runner, "EVENTS_PATH", events_path)
     monkeypatch.setattr(runner, "load_pit_earnings_events", _load_events)
     monkeypatch.setattr(runner, "build_equities_universe", _build_universe)
     monkeypatch.setenv("APCA_API_KEY_ID", "test-key")
     monkeypatch.setenv("APCA_API_SECRET_KEY", "test-secret")
     monkeypatch.setenv("TITAN_STATE_PATH", str(tmp_path / "paper_state.json"))
     monkeypatch.setenv("TITAN_BROKER_TRUTH_MAX_AGE_SECONDS", "30")
+    monkeypatch.delenv("TITAN_PIT_MAX_STALE_TRADING_DAYS", raising=False)
     monkeypatch.delenv("TITAN_EXEC_CERT_REFS", raising=False)
     monkeypatch.delenv("TITAN_EXEC_CERT_REF", raising=False)
     return calls
@@ -260,15 +278,31 @@ def test_shadow_analysis_only_prints_proposals_without_execution(
 ):
     from scripts import run_alpaca_shadow_session as shadow
 
+    event_date = prices_df.index[5].strftime("%Y-%m-%d")
+    valid_events = pd.DataFrame([
+        {
+            "symbol": sym,
+            "effective_trade_date": event_date,
+            "sue_price_deflated": 0.05 - idx * 0.01,
+        }
+        for idx, sym in enumerate(SYMBOLS)
+    ])
+    events_path = tmp_path / "shadow_events.parquet"
+    valid_events.to_parquet(events_path)
+    events_digest = hashlib.sha256(events_path.read_bytes()).hexdigest()
+
     class _FakeManifest:
         universe = list(SYMBOLS)
+        coverage_to = prices_df.index[-1].strftime("%Y-%m-%d")
+        checksums = {events_path.name: events_digest}
 
         @classmethod
         def load(cls, path):
             return cls()
 
     monkeypatch.setattr(shadow, "EquitiesUniverseManifest", _FakeManifest)
-    monkeypatch.setattr(shadow, "load_pit_earnings_events", lambda path: None)
+    monkeypatch.setattr(shadow, "EVENTS_PATH", events_path)
+    monkeypatch.setattr(shadow, "load_pit_earnings_events", lambda path: pd.read_parquet(path))
     monkeypatch.setattr(shadow, "CACHE_DIR", tmp_path)
     monkeypatch.setattr(
         shadow, "build_equities_universe",
@@ -854,3 +888,78 @@ def test_runner_etb_symbols_and_account_config_wiring(
         for order in summary.planned_orders
         if order["side"] == "SELL"
     )
+
+
+def test_paper_mode_pit_failures_block_before_adapter(
+    patched_runner, fake_engines, monkeypatch, tmp_path
+):
+    adapter_calls = []
+
+    def _no_adapter(*args):
+        adapter_calls.append(args)
+        return RecordingAdapter()
+
+    # 1. Missing events file
+    monkeypatch.setattr(runner, "EVENTS_PATH", tmp_path / "missing_events.parquet")
+    with pytest.raises(RuntimeError, match="PIT_EVENTS_MISSING"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    # 2. Checksum mismatch
+    bad_file = tmp_path / "tampered.parquet"
+    pd.DataFrame([{"symbol": "AAPL", "effective_trade_date": "2023-01-09", "sue_price_deflated": 0.1}]).to_parquet(bad_file)
+    monkeypatch.setattr(runner, "EVENTS_PATH", bad_file)
+    with pytest.raises(RuntimeError, match="PIT_DIGEST_MISMATCH"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    # 3. Empty events DataFrame
+    empty_file = tmp_path / "us_sp50_earnings_events_v1.parquet"
+    pd.DataFrame(columns=["symbol", "effective_trade_date", "sue_price_deflated"]).to_parquet(empty_file)
+    empty_digest = hashlib.sha256(empty_file.read_bytes()).hexdigest()
+    monkeypatch.setattr(runner, "EVENTS_PATH", empty_file)
+    monkeypatch.setattr(
+        runner.EquitiesUniverseManifest,
+        "checksums",
+        {empty_file.name: empty_digest},
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="PIT_EVENTS_EMPTY"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    # 4. Malformed schema
+    bad_schema_file = tmp_path / "us_sp50_earnings_events_v1.parquet"
+    pd.DataFrame([{"symbol": "AAPL", "effective_trade_date": "2023-01-09"}]).to_parquet(bad_schema_file)
+    bad_schema_digest = hashlib.sha256(bad_schema_file.read_bytes()).hexdigest()
+    monkeypatch.setattr(
+        runner.EquitiesUniverseManifest,
+        "checksums",
+        {bad_schema_file.name: bad_schema_digest},
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="PIT_EVENTS_MALFORMED"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    assert adapter_calls == []
+    assert fake_engines == []
+
+
+def test_paper_mode_pit_max_stale_trading_days_enforced_before_adapter(
+    patched_runner, fake_engines, monkeypatch
+):
+    adapter_calls = []
+
+    def _no_adapter(*args):
+        adapter_calls.append(args)
+        return RecordingAdapter()
+
+    for bad_val in ("0", "-1", "abc", "true"):
+        monkeypatch.setenv("TITAN_PIT_MAX_STALE_TRADING_DAYS", bad_val)
+        with pytest.raises(RuntimeError, match="TITAN_PIT_MAX_STALE_TRADING_DAYS"):
+            runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    # Valid positive bound against 2023 coverage_to in patched_runner -> stale in 2026
+    monkeypatch.setenv("TITAN_PIT_MAX_STALE_TRADING_DAYS", "5")
+    with pytest.raises(RuntimeError, match="PIT_DATA_STALE"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    assert adapter_calls == []
+    assert fake_engines == []

@@ -27,11 +27,14 @@ import pandas as pd
 
 from titan._core import TradeIntent
 from titan.execution._broker_types import OrderResult
+from titan.operations._metrics_integration import pit_provenance_rejections
 from titan.research.pead_factor import (
+    PitDataProvenanceError,
     calculate_pead_factor,
     calculate_quality_lowbeta_factor,
     composite_alpha_scores,
     generate_target_weights,
+    verify_pit_earnings_provenance,
 )
 from titan.risk.alpaca_compliance import AlpacaAccountTier, AlpacaComplianceGate
 
@@ -96,6 +99,10 @@ class DailyRebalanceOrchestrator:
         top_k: int = 5,
         bottom_k: int = 5,
         correlation_id: Optional[str] = None,
+        pit_manifest: Any = None,
+        pit_events_path: Any = None,
+        max_pit_stale_trading_days: Optional[int] = None,
+        reference_date: Any = None,
     ) -> RebalanceSummary:
         """Executes a single daily rebalance evaluation and dispatch cycle.
 
@@ -138,8 +145,34 @@ class DailyRebalanceOrchestrator:
                 dispatched_orders=(),
             )
 
-        # 2. Factor Signal Generation
-        pead_scores = calculate_pead_factor(prices_df, events_df=events_df)
+        # 2. Fail-closed PIT Provenance Gate & Factor Signal Generation
+        try:
+            verified_events = verify_pit_earnings_provenance(
+                prices_df,
+                events_df,
+                manifest=pit_manifest,
+                events_path=pit_events_path,
+                max_stale_trading_days=max_pit_stale_trading_days,
+                reference_date=reference_date,
+            )
+        except PitDataProvenanceError as exc:
+            pit_provenance_rejections.inc(tags={"reason_code": exc.reason_code})
+            return RebalanceSummary(
+                timestamp_utc=now_utc,
+                account_equity=account_equity,
+                tier=2 if tier == AlpacaAccountTier.LONG_ONLY_HEDGED else 1,
+                gross_exposure=0.0,
+                net_exposure=0.0,
+                compliance_approved=False,
+                rejection_reasons=(f"{exc.reason_code}: {exc}",),
+                orders_authorized=0,
+                orders_rejected=0,
+                orders_dispatched=0,
+                dispatched_orders=(),
+                planned_orders=(),
+            )
+
+        pead_scores = calculate_pead_factor(prices_df, events_df=verified_events)
         quality_scores = calculate_quality_lowbeta_factor(prices_df)
         composite = composite_alpha_scores(pead_scores, quality_scores)
         latest_scores = composite.iloc[-1]

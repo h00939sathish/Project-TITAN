@@ -19,6 +19,7 @@ import json
 import math
 import os
 import sys
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -44,9 +45,15 @@ from titan.execution import PaperConfig, PaperTradingEngine, create_broker_paper
 from titan.operations._metrics_integration import (
     broker_truth_freshness_rejections,
     paper_runner_preflight_rejections,
+    pit_provenance_rejections,
 )
 from titan.operations.daily_rebalance import DailyRebalanceOrchestrator, RebalanceSummary
 from titan.research.equities_event_screen_009 import load_pit_earnings_events
+from titan.research.pead_factor import (
+    PitDataProvenanceError,
+    verify_pit_earnings_provenance,
+    verify_pit_file_digest,
+)
 from titan.strategies.package_manifest import StrategyPackageManifest
 
 MANIFEST_PATH = _REPO_ROOT / "research" / "equities" / "manifests" / "us_sp50_earnings_pit_v1.json"
@@ -169,6 +176,53 @@ def _parse_max_gross_exposure_override() -> Optional[Decimal]:
     return val
 
 
+def _parse_pit_max_stale_trading_days() -> Optional[int]:
+    raw = os.environ.get("TITAN_PIT_MAX_STALE_TRADING_DAYS")
+    if raw is None or not raw.strip():
+        return None
+    stripped = raw.strip()
+    if stripped.lower() in ("true", "false") or not stripped.isdigit():
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "INVALID_PIT_MAX_STALE_DAYS"}
+        )
+        raise RuntimeError(
+            "TITAN_PIT_MAX_STALE_TRADING_DAYS must be a positive integer"
+        )
+    value = int(stripped)
+    if value <= 0:
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "INVALID_PIT_MAX_STALE_DAYS"}
+        )
+        raise RuntimeError(
+            "TITAN_PIT_MAX_STALE_TRADING_DAYS must be a positive integer"
+        )
+    return value
+
+
+def _load_verified_pit_events(
+    manifest: EquitiesUniverseManifest,
+    *,
+    max_stale_trading_days: Optional[int],
+    reference_date: Any,
+) -> pd.DataFrame:
+    verify_pit_file_digest(manifest, EVENTS_PATH)
+    try:
+        events_df = load_pit_earnings_events(EVENTS_PATH)
+    except Exception as exc:
+        raise PitDataProvenanceError(
+            f"PIT_EVENTS_MALFORMED: failed to read PIT events file: {exc}",
+            reason_code="PIT_EVENTS_MALFORMED",
+        ) from exc
+    return verify_pit_earnings_provenance(
+        pd.DataFrame(),
+        events_df,
+        manifest=manifest,
+        events_path=EVENTS_PATH,
+        max_stale_trading_days=max_stale_trading_days,
+        reference_date=reference_date,
+    )
+
+
 def _configured_account_id() -> str:
     return os.environ.get("TITAN_ACCOUNT_ID", "").strip() or "paper-1"
 
@@ -251,10 +305,46 @@ def run_live_paper_rebalance(
 
     account_id = _configured_account_id()
     etb_symbols = _parse_etb_symbols(os.environ.get("TITAN_ETB_SYMBOLS"))
+    max_pit_stale = _parse_pit_max_stale_trading_days()
+    reference_date = datetime.now(timezone.utc).date() if max_pit_stale is not None else None
 
     if dry_run:
         manifest = EquitiesUniverseManifest.load(MANIFEST_PATH)
-        events_df, prices_df, current_prices = _load_universe_prices(manifest)
+        try:
+            verified_events = _load_verified_pit_events(
+                manifest,
+                max_stale_trading_days=max_pit_stale,
+                reference_date=reference_date,
+            )
+            events_df, prices_df, current_prices = _load_universe_prices(manifest)
+            if events_df is None:
+                events_df = verified_events
+        except PitDataProvenanceError as exc:
+            pit_provenance_rejections.inc(tags={"reason_code": exc.reason_code})
+            total_equity = float(os.environ.get("TITAN_DRY_RUN_EQUITY", "100000"))
+            summary = RebalanceSummary(
+                timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                account_equity=total_equity,
+                tier=2 if total_equity < 30000.0 else 1,
+                gross_exposure=0.0,
+                net_exposure=0.0,
+                compliance_approved=False,
+                rejection_reasons=(f"{exc.reason_code}: {exc}",),
+                orders_authorized=0,
+                orders_rejected=0,
+                orders_dispatched=0,
+                dispatched_orders=(),
+                planned_orders=(),
+            )
+            _print_summary(
+                account_id=account_id,
+                total_equity=total_equity,
+                dry_run=True,
+                summary=summary,
+                etb_symbols=etb_symbols,
+            )
+            return summary
+
         total_equity = float(os.environ.get("TITAN_DRY_RUN_EQUITY", "100000"))
         orchestrator = DailyRebalanceOrchestrator(
             engine=None,
@@ -269,6 +359,10 @@ def run_live_paper_rebalance(
             etb_symbols=etb_symbols,
             top_k=5,
             bottom_k=5,
+            pit_manifest=manifest,
+            pit_events_path=EVENTS_PATH,
+            max_pit_stale_trading_days=max_pit_stale,
+            reference_date=reference_date,
         )
         _print_summary(
             account_id=account_id,
@@ -292,6 +386,17 @@ def run_live_paper_rebalance(
     certificate_ref = os.environ.get("TITAN_EXEC_CERT_REF") or None
 
     manifest = EquitiesUniverseManifest.load(MANIFEST_PATH)
+    try:
+        _load_verified_pit_events(
+            manifest,
+            max_stale_trading_days=max_pit_stale,
+            reference_date=reference_date,
+        )
+    except PitDataProvenanceError as exc:
+        pit_provenance_rejections.inc(tags={"reason_code": exc.reason_code})
+        paper_runner_preflight_rejections.inc(tags={"reason_code": exc.reason_code})
+        raise RuntimeError(f"{exc.reason_code}: {exc}") from exc
+
     api_key = os.environ.get("APCA_API_KEY_ID", "")
     secret_key = os.environ.get("APCA_API_SECRET_KEY", "")
     adapter = (
@@ -398,6 +503,10 @@ def run_live_paper_rebalance(
             etb_symbols=etb_symbols,
             top_k=5,
             bottom_k=5,
+            pit_manifest=manifest,
+            pit_events_path=EVENTS_PATH,
+            max_pit_stale_trading_days=max_pit_stale,
+            reference_date=reference_date,
         )
         _print_summary(
             account_id=account_id,

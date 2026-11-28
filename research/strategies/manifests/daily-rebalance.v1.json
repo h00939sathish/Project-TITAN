@@ -5,7 +5,7 @@
   "files": [
     {
       "path": "scripts/run_live_paper_session.py",
-      "sha256": "67263df89b8c8b3797d01eda1bb95f1d7792d153ba1ebb5de6960be05022fa88"
+      "sha256": "6d4fa09644541ee8fbfded437ea5bdb1e4a29c4371f75a267005fc003efa451e"
     },
     {
       "path": "src/titan/data/equities_universe.py",
@@ -13,7 +13,7 @@
     },
     {
       "path": "src/titan/operations/daily_rebalance.py",
-      "sha256": "eb5a8256bd7dc88a7d5068bad5d95a5a0516de4913a6285ff2654a2122aa0e81"
+      "sha256": "ee37dec5de98f67c3c0a3a47d65e54485a7d07bd4f6629b1631c43be90633b79"
     },
     {
       "path": "src/titan/research/equities_event_screen_009.py",
@@ -25,12 +25,12 @@
     },
     {
       "path": "src/titan/research/pead_factor.py",
-      "sha256": "4e70688112cb105689d4aaa2bb24fc835031f582c86c970ecb7d4b6e779fe7b4"
+      "sha256": "7a66eee1862737a3c9ad2b34b847092d82db83df6ab8b25019ea559f43def2be"
     },
     {
       "path": "src/titan/risk/alpaca_compliance.py",
       "sha256": "8c43a33a8d901f389b11a67ba9b69167d8442dc8305dac116e247485ece6a570"
     }
   ],
-  "package_digest": "5e5ed6776f646e3a75decc6b97910cc2dc5caecf677a9e82653a368f771129b4"
+  "package_digest": "951c358d9b70028bdcd967f82a6cafd359b979aaf8d6eee8431bf569af669e3e"
 }

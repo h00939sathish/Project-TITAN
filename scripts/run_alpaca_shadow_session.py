@@ -27,6 +27,7 @@ from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
 from titan.data.equities_universe import EquitiesUniverseManifest, build_equities_universe
 from titan.operations.daily_rebalance import DailyRebalanceOrchestrator
 from titan.research.equities_event_screen_009 import load_pit_earnings_events
+from titan.research.pead_factor import verify_pit_file_digest
 from titan.risk.alpaca_compliance import AlpacaComplianceGate
 
 MANIFEST_PATH = _REPO_ROOT / "research" / "equities" / "manifests" / "us_sp50_earnings_pit_v1.json"
@@ -40,6 +41,7 @@ def main():
     print("=" * 78)
 
     manifest = EquitiesUniverseManifest.load(MANIFEST_PATH)
+    verify_pit_file_digest(manifest, EVENTS_PATH)
     events_df = load_pit_earnings_events(EVENTS_PATH)
 
     # Load universe
@@ -71,6 +73,8 @@ def main():
         etb_symbols=list(prices_df.columns), # All SP50 are ETB
         top_k=5,
         bottom_k=5,
+        pit_manifest=manifest,
+        pit_events_path=EVENTS_PATH,
     )
 
     print("Execution Admission: not attempted (no engine attached)")
@@ -111,6 +115,8 @@ def main():
         etb_symbols=list(prices_df.columns),
         top_k=5,
         bottom_k=5,
+        pit_manifest=manifest,
+        pit_events_path=EVENTS_PATH,
     )
 
     print("Execution Admission: not attempted (no engine attached)")
@@ -132,6 +138,8 @@ def main():
         events_df=events_df,
         top_k=5,
         bottom_k=5,
+        pit_manifest=manifest,
+        pit_events_path=EVENTS_PATH,
     )
 
     print(f"Pre-trade gate result: restricted — {summary_restr.rejection_reasons[0]}")

@@ -56,3 +56,7 @@ blocked_orders_total = _REGISTRY.counter("blocked_orders_total")
 gate_rejections_total = _REGISTRY.counter("gate_rejections_total")
 qualification_age_days = _REGISTRY.gauge("qualification_age_days")
 
+# Data provenance & sleeve telemetry metrics (ADR-039)
+pit_provenance_rejections = _REGISTRY.counter("data.pit_provenance_rejections")
+sleeve_telemetry_failures = _REGISTRY.counter("sleeve.telemetry_failures")
+
