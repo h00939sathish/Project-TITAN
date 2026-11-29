@@ -72,7 +72,7 @@ or `execution.paper_runner_preflight_rejections`; engine refuses to route intent
 | `CERTIFICATE_REVOCATION_INVALID` | JSON parse failure, bad signature, wrong version, non-UTC timestamp, or non-hex digest in bundle — OR revocation watermark replay failed on start | Inspect file at `TITAN_EXEC_REVOCATION_PATH`; re-issue a correctly signed bundle; **do NOT delete `.titan_state.db`** to clear the watermark |
 | `CERTIFICATE_REVOCATION_UNAVAILABLE` | File missing/unreadable, public key absent or malformed, or event-store failure when persisting the watermark | Confirm file path, permissions, and `TITAN_EXEC_REVOCATION_PUBKEY`; check `event_store.health`; re-issue the bundle if necessary |
 | `CERTIFICATE_REVOCATION_ROLLBACK` | On-disk sequence ≤ durable high-water mark (rollback or replay attack detected) | Issue a new signed list with `--sequence` strictly greater than the current watermark; **never** restore an older bundle |
-| `CERTIFICATE_REVOKED` | Certificate's digest, nonce, content digest, or strategy ID appears in the active revocation list | Revocation is intentional; if erroneous, issue a new signed list that does not include the entry (new sequence required) |
+| `CERTIFICATE_REVOKED` | Certificate's digest, nonce, content digest, or strategy ID appears in the active revocation list | Revocation is intentional; if erroneous, run `scripts/revoke_certificate.py` with `--replace` (passing any remaining entries to keep; a strictly higher sequence is required) so the erroneous entry is not merged back from the existing bundle |
 
 **Recovery steps:**
 
