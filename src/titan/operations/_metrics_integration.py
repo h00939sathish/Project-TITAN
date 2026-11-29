@@ -60,3 +60,8 @@ qualification_age_days = _REGISTRY.gauge("qualification_age_days")
 pit_provenance_rejections = _REGISTRY.counter("data.pit_provenance_rejections")
 sleeve_telemetry_failures = _REGISTRY.counter("sleeve.telemetry_failures")
 
+# Scheduler session & idempotency metrics (ADR-040)
+scheduler_cycle_skips = _REGISTRY.counter("scheduler.cycle_skips")
+scheduler_cycle_duplicates = _REGISTRY.counter("scheduler.cycle_duplicates")
+scheduler_cycle_executions = _REGISTRY.counter("scheduler.cycle_executions")
+
