@@ -224,6 +224,69 @@ System state: ACTIVE
 
 If drift is detected, the system starts in HALTED. Investigate drift before releasing.
 
+## Certificate revocation provisioning (ADR-042)
+
+Mandatory for all `--live` paper-session runs. The revocation source must be deployed
+and verified before the engine will accept certificates.
+
+### Environment variables
+
+| Variable | Required for --live | Description |
+|---|---|---|
+| `TITAN_EXEC_REVOCATION_PATH` | Yes | Path to the signed `RevocationList` JSON file |
+| `TITAN_EXEC_REVOCATION_PUBKEY` | Yes | Ed25519 public key (32-byte raw hex) matching the signing key |
+| `TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS` | Yes | Maximum age (seconds) the revocation list may be before staleness kills routing |
+| `TITAN_REQUIRE_CERT_REVOCATION` | Optional | Set to `1` / `true` to force revocation checks even without `PaperConfig.require_revocation_source` |
+
+### Issuing or rotating a signed revocation list
+
+Use `scripts/revoke_certificate.py` for all issuance and rotation:
+
+```bash
+# Initial issuance — creates a new signed list (empty, no entries revoked yet)
+python scripts/revoke_certificate.py \
+    --private-key-hex <32-byte-priv-hex> \
+    --out-file /path/to/revocations.json \
+    --expires-at 2026-12-01T00:00:00Z
+
+# Rotate — extend expiry without adding revoked entries (monotonic sequence enforced)
+python scripts/revoke_certificate.py \
+    --private-key-hex <32-byte-priv-hex> \
+    --out-file /path/to/revocations.json \
+    --expires-at 2026-12-08T00:00:00Z \
+    --public-key-hex <32-byte-pub-hex>
+
+# Revoke a specific certificate by digest
+python scripts/revoke_certificate.py \
+    --private-key-hex <32-byte-priv-hex> \
+    --out-file /path/to/revocations.json \
+    --expires-at 2026-12-08T00:00:00Z \
+    --revoke-cert-digest <sha256-hex> \
+    --reason "compromised strategy key" \
+    --public-key-hex <32-byte-pub-hex>
+```
+
+The script writes atomically via `tempfile + os.replace`. If `--out-file` already
+exists, the new `--sequence` must be strictly greater than the current value
+(anti-rollback). Omit `--sequence` to auto-increment.
+
+### Anti-rollback watermark
+
+The engine persists a durable `RevocationWatermarkUpdated` event each time a valid
+list with a higher sequence is consumed. On restart it replays these events to restore
+`_revocation_high_water_seq`. If the on-disk file presents a sequence lower than the
+watermark, `CERTIFICATE_REVOCATION_ROLLBACK` blocks all intent routing. If replay of
+watermark events fails (corrupt payload), the engine sets its kill switch to
+`CERTIFICATE_REVOCATION_INVALID`. **Never delete or truncate `.titan_state.db`** to
+reset the watermark; issue a fresh signed list with a higher sequence instead.
+
+### Staleness enforcement
+
+The engine rejects lists where `expires_at` is in the past (reason code
+`CERTIFICATE_REVOCATION_STALE`). Rotate the list before expiry. Set
+`TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS` to a value that gives adequate rotation
+lead-time for your deployment cadence (recommended: 3600–86400 s).
+
 ## Session end
 
 - Close all Python processes.

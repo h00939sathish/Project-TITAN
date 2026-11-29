@@ -54,6 +54,10 @@ from titan.research.pead_factor import (
     verify_pit_earnings_provenance,
     verify_pit_file_digest,
 )
+from titan.research.promotion_certificate import (
+    CertificateRevocationError,
+    PromotionCertificateRegistry,
+)
 from titan.strategies.package_manifest import StrategyPackageManifest
 
 MANIFEST_PATH = _REPO_ROOT / "research" / "equities" / "manifests" / "us_sp50_earnings_pit_v1.json"
@@ -129,32 +133,64 @@ def _daily_rebalance_certificate_refs() -> Optional[dict[tuple[str, str], str]]:
     return normalized
 
 
-def _parse_broker_truth_max_age() -> float:
-    raw = os.environ.get("TITAN_BROKER_TRUTH_MAX_AGE_SECONDS")
+def _parse_required_positive_float_env(
+    env_var: str, missing_code: str, invalid_code: str
+) -> float:
+    raw = os.environ.get(env_var)
     if raw is None or not raw.strip():
-        paper_runner_preflight_rejections.inc(
-            tags={"reason_code": "MISSING_BROKER_TRUTH_MAX_AGE"}
-        )
+        paper_runner_preflight_rejections.inc(tags={"reason_code": missing_code})
         raise RuntimeError(
-            "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS must be explicitly configured to a positive finite value"
+            f"{env_var} must be explicitly configured to a positive finite value"
         )
     try:
         value = float(raw)
     except ValueError as exc:
-        paper_runner_preflight_rejections.inc(
-            tags={"reason_code": "INVALID_BROKER_TRUTH_MAX_AGE"}
-        )
-        raise RuntimeError(
-            "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS must be a positive finite number"
-        ) from exc
+        paper_runner_preflight_rejections.inc(tags={"reason_code": invalid_code})
+        raise RuntimeError(f"{env_var} must be a positive finite number") from exc
     if not math.isfinite(value) or value <= 0:
+        paper_runner_preflight_rejections.inc(tags={"reason_code": invalid_code})
+        raise RuntimeError(f"{env_var} must be a positive finite number")
+    return value
+
+
+def _parse_broker_truth_max_age() -> float:
+    return _parse_required_positive_float_env(
+        "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS",
+        "MISSING_BROKER_TRUTH_MAX_AGE",
+        "INVALID_BROKER_TRUTH_MAX_AGE",
+    )
+
+
+def _parse_revocation_config() -> tuple[str, str, float]:
+    revocation_list_path = os.environ.get("TITAN_EXEC_REVOCATION_PATH", "").strip()
+    if not revocation_list_path:
         paper_runner_preflight_rejections.inc(
-            tags={"reason_code": "INVALID_BROKER_TRUTH_MAX_AGE"}
+            tags={"reason_code": "MISSING_REVOCATION_SOURCE"}
         )
         raise RuntimeError(
-            "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS must be a positive finite number"
+            "MISSING_REVOCATION_SOURCE: TITAN_EXEC_REVOCATION_PATH must be configured"
         )
-    return value
+    revocation_pubkey_hex = os.environ.get("TITAN_EXEC_REVOCATION_PUBKEY", "").strip()
+    if not revocation_pubkey_hex:
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "MISSING_REVOCATION_PUBKEY"}
+        )
+        raise RuntimeError(
+            "MISSING_REVOCATION_PUBKEY: TITAN_EXEC_REVOCATION_PUBKEY must be configured"
+        )
+    if PromotionCertificateRegistry._parse_public_key(revocation_pubkey_hex) is None:
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "INVALID_REVOCATION_PUBKEY"}
+        )
+        raise RuntimeError(
+            "INVALID_REVOCATION_PUBKEY: TITAN_EXEC_REVOCATION_PUBKEY must be a valid 32-byte Ed25519 hex key"
+        )
+    revocation_max_age_seconds = _parse_required_positive_float_env(
+        "TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS",
+        "MISSING_REVOCATION_MAX_AGE",
+        "INVALID_REVOCATION_MAX_AGE",
+    )
+    return revocation_list_path, revocation_pubkey_hex, revocation_max_age_seconds
 
 
 def _parse_etb_symbols(raw: Optional[str]) -> tuple[str, ...]:
@@ -380,6 +416,21 @@ def run_live_paper_rebalance(
         raise ValueError("Paper mode requires a non-empty durable state_path (TITAN_STATE_PATH)")
 
     max_age_seconds = _parse_broker_truth_max_age()
+    (
+        revocation_list_path,
+        revocation_pubkey_hex,
+        revocation_max_age_seconds,
+    ) = _parse_revocation_config()
+    try:
+        PromotionCertificateRegistry(
+            revocation_list_path=revocation_list_path,
+            revocation_public_key_hex=revocation_pubkey_hex,
+            revocation_max_age_seconds=revocation_max_age_seconds,
+            require_revocation_source=True,
+        ).verify_revocation_list()
+    except CertificateRevocationError as exc:
+        paper_runner_preflight_rejections.inc(tags={"reason_code": exc.reason_code})
+        raise RuntimeError(f"{exc.reason_code}: {exc}") from exc
     gross_exposure_override = _parse_max_gross_exposure_override()
     package_digest = resolve_daily_rebalance_package_digest()
     certificate_refs = _daily_rebalance_certificate_refs()
@@ -425,6 +476,10 @@ def run_live_paper_rebalance(
         account_id=account_id,
         state_path=state_path,
         broker_truth_max_age_seconds=max_age_seconds,
+        revocation_list_path=revocation_list_path,
+        revocation_public_key_hex=revocation_pubkey_hex,
+        revocation_max_age_seconds=revocation_max_age_seconds,
+        require_revocation_source=True,
     )
     engine = PaperTradingEngine(paper_config, adapter)
 
