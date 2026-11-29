@@ -105,6 +105,112 @@ releases it automatically. Review
 process-local, so an operator deployment must export/scrape these metrics for
 alerting. Any such rejection blocks routing.
 
+## Scheduler daemon operations (`ADR-040`)
+
+`scripts/schedule_alpaca_rebalance.py` runs in dry-run mode by default (`dry_run=True`).
+Live paper submission is selected only with `--live` (plus `--hour`, `--minute`,
+`--account-id`, and `--state-path` / `TITAN_SCHEDULER_STATE_PATH`, defaulting to
+`.titan_scheduler_state.json`).
+
+1. **Fail-closed pre-dispatch & post-wait revalidation:** Before dispatching a
+   cycle—and again immediately after any wait (`sleep_fn`)—`run_scheduler_cycle(...)`
+   validates clock availability, timezone awareness, bounded clock age, US trading
+   calendar (`titan.data.calendar`), RTH window (`09:30–16:00 ET`, or `09:30–13:00 ET`
+   on early-close dates), and `clock.is_open`.
+2. **Fail-closed `SCHEDULER_*` reason codes:** Any failed gate skips dispatch with
+   zero rebalance calls and emits `scheduler.cycle_skips` tagged with:
+   - `SCHEDULER_CLOCK_UNAVAILABLE` — broker clock request failed or malformed
+   - `SCHEDULER_CLOCK_STALE` — clock timestamp missing timezone or older than `max_clock_age_seconds`
+   - `SCHEDULER_HOLIDAY_CLOSED` — non-trading day / exchange holiday
+   - `SCHEDULER_EARLY_CLOSE_CLOSED` — past `13:00 ET` on an early-close session
+   - `SCHEDULER_MARKET_CLOSED` — outside RTH or `clock.is_open` is false
+   - `SCHEDULER_WINDOW_EXPIRED` — target execution window elapsed
+   - `SCHEDULER_DUPLICATE_CYCLE` — deterministic `cycle_key` already completed for `trading_date` (also increments `scheduler.cycle_duplicates`)
+   - `SCHEDULER_LEDGER_CORRUPT` — `.titan_scheduler_state.json` failed JSON/schema validation
+3. **Corrupt-ledger preservation:** If `.titan_scheduler_state.json` is corrupted,
+   the scheduler fails closed (`SCHEDULER_LEDGER_CORRUPT`). **NEVER** delete or
+   silently reset `.titan_scheduler_state.json`; preserve the file for forensic
+   inspection and explicit operator recovery.
+
+## Read-only operator dashboard operations (`ADR-041`)
+
+Start the local operator dashboard with:
+
+```bash
+python scripts/start_dashboard.py
+```
+
+- **Loopback & remote bind guard:** `scripts/start_dashboard.py` binds to
+  `127.0.0.1:8082` by default (`dashboard/server.py` defaults to `127.0.0.1:8000`
+  when invoked directly). Any non-loopback `--host` bind refuses to start unless
+  a non-empty `TITAN_DASHBOARD_AUTH_TOKEN` is configured (`Host` / `Origin` and
+  bearer-token checks enforced).
+- **Strict read-only authority:** All `/api/control/*` routes are disabled and
+  return HTTP `403` (`READ_ONLY_DISABLED`), incrementing
+  `dashboard.blocked_control_attempts`. The dashboard never instantiates
+  `TradingClient.cancel_orders()` or triggers/releases the kill switch; use the
+  canonical `PaperTradingEngine` / CLI path instead.
+- **Fail-closed telemetry:** Missing or unreadable `.titan_state.db` / metrics
+  files report `"kill_switch": "UNKNOWN"` (never `"RELEASED"`). Missing bar CSVs
+  for `/api/bars/{symbol}` return `[]` with zero synthetic bar fallback, and
+  unavailable realized PnL reports `null`/`None` (`pnl_pct` is computed from
+  `cost_basis`).
+
+## Fail-closed PIT & sleeve checks (`ADR-039`)
+
+- **Strict PIT vs. exploratory proxy separation:** `calculate_pead_factor(...)`
+  validates non-empty PIT event frames and manifest SHA-256 digests (`daily-rebalance.v1.json`,
+  `us_sp50_earnings_pit_v1.json`). Any mismatch or missing/stale PIT data raises
+  `PitDataProvenanceError`, increments `data.pit_provenance_rejections`, and
+  returns zero intents (`compliance_approved=False`). Exploratory 63-bar proxies
+  live exclusively in `calculate_exploratory_pead_proxy(...)` and never qualify
+  for routing. `EQ-009` remains closed (`negative_result`).
+- **Sleeve telemetry honesty:** `CryptoSleeveEngine` and `OptionsSleeveEngine`
+  default to `enabled=False` (`status="DISABLED"`), emit `sleeve.telemetry_failures`
+  on missing/mismatched feeds (`CRYPTO_PROVIDER_ERROR`, `CRYPTO_INSUFFICIENT_BARS`,
+  `CRYPTO_TIMEFRAME_MISMATCH`) or missing option quotes without synthesizing bars
+  or spreads. Tournament scoreboards report `DISABLED`, `SHADOW_ONLY`,
+  `UNAVAILABLE`, or `HALTED` truthfully.
+- **India virtual ledger (`.titan_india_state.json`):** JSON syntax, schema,
+  non-negative quantities/prices, and `allocated_capital_inr` cap are validated
+  before evaluation. Missing, corrupt, or over-cap state halts evaluation
+  (`status="HALTED"`) and **preserves `.titan_india_state.json` untouched**—never
+  overwrite or reseed it.
+
+## Operational Metrics & Alert Thresholds
+
+Monitor and export/scrape the following Task 6 signals (see `docs/reference/OBSERVABILITY.md`):
+
+- `execution.mode_state` — active mode (`DRY_RUN` vs `LIVE_PAPER` vs `HALTED`)
+- `intents_rejected` / `blocked_orders_total` / `execution.certificate_rejections` — risk, governance, and certificate rejections
+- `data.pit_provenance_rejections` / `data.pit_digest_valid` / `execution.broker_truth_freshness_rejections` — PIT manifest validity and broker-truth observation freshness
+- `scheduler.cycle_skips` / `scheduler.cycle_duplicates` — scheduler gate skips (by `reason_code`) and duplicate-cycle suppressions
+- `orders_unknown` — unresolved/ambiguous broker order submissions
+- `execution.fill_delta_bps` / `fill_price_basis_fallbacks` — fill slippage vs. decision/expected price and fallback basis usage
+- `event_store.health` / `event_store.errors` — durable SQLite event-store availability and write/read errors
+- `drift_count_warning` / `drift_count_critical` / `last_reconciliation_age_seconds` — position/cash reconciliation drift and recency
+- `risk.kill_switch_state` / `kill_switch_triggered` — persistent kill-switch latch state and trigger events
+- `dashboard.blocked_control_attempts` — rejected `/api/control/*` mutation attempts
+
+**Mandatory alert triggers (page / contain immediately):**
+
+- **Bypass attempt:** `dashboard.blocked_control_attempts > 0`, `execution.certificate_rejections > 0`, or uncertified/blocked order attempt (`blocked_orders_total` spike).
+- **Closed-market run:** `scheduler.cycle_skips` on `SCHEDULER_MARKET_CLOSED`, `SCHEDULER_HOLIDAY_CLOSED`, `SCHEDULER_EARLY_CLOSE_CLOSED`, `SCHEDULER_CLOCK_UNAVAILABLE`, `SCHEDULER_CLOCK_STALE`, or `SCHEDULER_LEDGER_CORRUPT`, or any execution attempt outside valid RTH.
+- **Missing/stale PIT data:** `data.pit_digest_valid == 0`, `data.pit_provenance_rejections > 0`, or `execution.broker_truth_freshness_rejections > 0`.
+- **Persistent Unknown order:** `orders_unknown > 0` persisting across reconciliation checks without terminal broker resolution.
+- **Reconciliation drift:** `drift_count_critical > 0` (auto-halts routing; immediate page) or `drift_count_warning > 0` / stale `last_reconciliation_age_seconds`.
+- **Event-store failure:** `event_store.health == 0` or `event_store.errors > 0`.
+
+## Rollback Procedure (Task 6)
+
+If an operational defect, safety alert, or unexpected execution state occurs:
+
+1. Set reviewed `execution_enabled` / `--live` automation to `false` (default dry-run).
+2. Keep the kill switch latched if triggered (`HALTED`).
+3. Preserve `.titan_state.db`, `.titan_india_state.json`, and `.titan_scheduler_state.json` (NEVER delete events or reset state to make the dashboard look clean).
+4. Revert code/artifact to a known verified commit/manifest digest.
+5. Reconcile against broker truth before any authorized two-person re-enablement.
+
 ## Restarting a session
 
 ```bash
@@ -121,7 +227,7 @@ If drift is detected, the system starts in HALTED. Investigate drift before rele
 ## Session end
 
 - Close all Python processes.
-- Verify no state files remain (or archive them for audit).
+- Preserve and archive `.titan_state.db`, `.titan_india_state.json`, and `.titan_scheduler_state.json` for audit (never delete event stores or state ledgers to clear UI state).
 
 ## Incident response
 

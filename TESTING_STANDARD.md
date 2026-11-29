@@ -1,11 +1,11 @@
 # Testing Standard
 
 > **Owner:** Quality and Reliability Engineering
-> **Status:** Active — v1.1
-> **Last Review:** 2026-08-18
+> **Status:** Active — v1.2
+> **Last Review:** 2026-11-29
 > **Decision Authority:** Quality Owner; Risk Owner for live gates
 > **Depends On:** [specifications/Execution.spec.md](specifications/Execution.spec.md), [specifications/Risk.spec.md](specifications/Risk.spec.md), [specifications/TradeIntent.spec.md](specifications/TradeIntent.spec.md), [AGENTS.md](AGENTS.md)
-> **Supersedes:** v1.0
+> **Supersedes:** v1.1
 > **Review Frequency:** Per test-policy change; quarterly otherwise
 
 ## Rule
@@ -37,4 +37,15 @@ Unit and integration tests run on every change. Contract, replay, simulation, an
 ## Test data and determinism
 
 Use licensed, versioned fixtures; redact account and personal data; freeze clocks, random seeds, and configuration. Tests must not call live brokers or use production credentials. Golden event streams include normal, partial-fill, reject, disconnect, correction, and restart paths. Performance results compare the same workload and hardware class to a recorded baseline.
+
+## Task 6 acceptance requirements
+
+Before enabling any paper or live strategy path, the following acceptance checks must pass and be recorded:
+
+1. **Clean-checkout contract verification:** Verify in a clean checkout that no strategy or script path outside the canonical `PaperTradingEngine` adapter boundary can submit orders; unqualified or absorbing negative-result strategies (including `EQ-009` and closed directional crypto/options rules) never reach a broker adapter; every restart recovers persisted state or fails closed to `HALTED` (including malformed certificate nonces and missing/corrupt state); duplicate or ambiguous (`UNKNOWN`) submissions reconcile against broker truth without blind resend; and PIT provenance, manifest SHA-256, or broker-truth freshness failures produce zero intents (`compliance_approved=False`).
+2. **Deterministic fake-broker end-to-end acceptance:** End-to-end runner, rebalance, and reconciliation suites must run against a deterministic fake broker with **zero production credentials and zero live orders**. A real Alpaca paper session requires separate human approval after all code gates pass.
+3. **Scheduler & dashboard security and XSS tests (`ADR-040`, `ADR-041`):**
+   - Scheduler acceptance tests verify clock availability/staleness, US exchange holidays, early closes (`13:00 ET`), post-wait clock revalidation, deterministic cycle-key duplicate suppression, process restart idempotency, and corrupted `.titan_scheduler_state.json` fail-closed preservation.
+   - Dashboard acceptance tests verify clean-clone import via `scripts/start_dashboard.py`, strict read-only `/api/control/*` `403` rejection, loopback bind defaults and non-loopback `TITAN_DASHBOARD_AUTH_TOKEN` + `Host`/`Origin` enforcement, fail-closed `UNKNOWN` kill-switch state and empty `[]` bars on missing data, `cost_basis` / `realized_pnl` accuracy, and DOM XSS sanitization (hostile symbol and order strings rendered safely as text without `.innerHTML`).
+4. **Operational soak vs. statistical alpha separation:** Operational paper soak duration is set by the Risk Owner and **never serves as statistical proof of alpha** (an arbitrary 60-day paper soak does not validate a strategy). Strategy admission separately requires preregistered, net-of-cost out-of-sample (OOS) evidence and a valid, authorized signed execution certificate.
 

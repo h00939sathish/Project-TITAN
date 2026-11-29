@@ -14,28 +14,34 @@
 ## Detection
 
 Incidents are detected through:
-1. **Health endpoint** (`SystemHealth` report) showing DEGRADED or HALTED state
-2. **Reconciliation drift** — Critical drift auto-halts; Warning drift alerts
-3. **Kill switch trigger** — Operator action or automated circuit breaker
-4. **Test failures** — CI/CD or scheduled integration tests
+1. **Health endpoint & telemetry** (`SystemHealth` report and Task 6 safety alerts) showing `DEGRADED` or `HALTED` state (`risk.kill_switch_state`, `event_store.health == 0`, `event_store.errors > 0`)
+2. **Reconciliation drift** — Critical drift (`drift_count_critical > 0`) auto-halts and pages immediately; Warning drift (`drift_count_warning > 0`) or stale `last_reconciliation_age_seconds` alerts
+3. **Kill switch trigger** — Operator action or automated circuit breaker (`kill_switch_triggered`)
+4. **Bypass & authority attempts** — `dashboard.blocked_control_attempts > 0` (HTTP `403` on `/api/control/*`), `execution.certificate_rejections > 0`, or `blocked_orders_total` increases
+5. **Closed-market / scheduler gate faults** — `scheduler.cycle_skips` for `SCHEDULER_MARKET_CLOSED`, `SCHEDULER_HOLIDAY_CLOSED`, `SCHEDULER_EARLY_CLOSE_CLOSED`, `SCHEDULER_CLOCK_UNAVAILABLE`, `SCHEDULER_CLOCK_STALE`, or `SCHEDULER_LEDGER_CORRUPT`
+6. **Missing/stale PIT or broker-truth data** — `data.pit_digest_valid == 0`, `data.pit_provenance_rejections > 0`, or `execution.broker_truth_freshness_rejections > 0`
+7. **Persistent `Unknown` orders** — `orders_unknown > 0` unresolved across reconciliation checks (or `execution.fill_delta_bps` / `fill_price_basis_fallbacks` anomalies)
+8. **Test failures** — CI/CD or scheduled integration tests
 
 ## Containment
 
-1. **Halt trading:** If not already halted, trigger kill switch
-2. **Preserve evidence:** Copy logs, event store, and current state snapshot
-3. **Assess scope:** Is this a data issue, code bug, or external dependency failure?
+1. **Halt trading & disable live automation:** If not already halted, trigger the kill switch via the canonical `PaperTradingEngine` / CLI path and set reviewed `execution_enabled` / `--live` automation to `false` (default dry-run). Note that the local dashboard (`scripts/start_dashboard.py`) is strictly read-only (`403` on `/api/control/*`) and cannot cancel orders or release/trigger the kill switch.
+2. **Preserve all evidence intact:** Preserve and copy logs along with `.titan_state.db`, `.titan_india_state.json`, and `.titan_scheduler_state.json`. **NEVER** delete events, overwrite corrupted ledgers, or reset state files to make the dashboard look clean.
+3. **Assess scope:** Classify whether the trigger is a bypass attempt, closed-market run, missing/stale PIT data, persistent `Unknown` order, critical reconciliation drift, event-store/ledger corruption, code bug, or external dependency failure.
 
 ## Investigation
 
 1. Check `knowledge/incidents/` for similar past incidents
-2. Review event store replay for illegal state transitions
-3. Run reconciliation to identify drift sources
-4. Check adapter health for connectivity issues
+2. Review event store replay for illegal state transitions or malformed certificate nonces
+3. Run reconciliation against broker truth to identify drift sources and resolve any `Unknown` orders without blind resend
+4. Inspect `.titan_india_state.json` and `.titan_scheduler_state.json` (read-only) if `HALTED` or `SCHEDULER_LEDGER_CORRUPT` occurred
+5. Check adapter health, broker clock freshness, and PIT manifest SHA-256 digests (`data.pit_digest_valid`)
 
 ## Recovery
 
-1. Fix root cause.
-2. Authorize the release — two distinct approvers, the kill trigger's
+1. Fix root cause (or execute **Rollback** below).
+2. **Fail-closed rollback rule:** Set reviewed `execution_enabled` / `--live` automation to `false`, keep the kill switch latched if triggered (`HALTED`), preserve `.titan_state.db`, `.titan_india_state.json`, and `.titan_scheduler_state.json`, revert code/artifact to a known verified commit and manifest digest, and reconcile against broker truth before any authorized two-person re-enablement.
+3. Authorize the release — two distinct approvers, the kill trigger's
    correlation id, an assessment reference and a remediation/rollback reference:
    ```
    python scripts/release_kill_switch.py \
@@ -44,16 +50,21 @@ Incidents are detected through:
        --assessment "INC-9 root cause & scope" \
        --remediation "rollback to v2.0.3 per INC-9"
    ```
-3. Let the **running** session perform the release. It polls
+4. Let the **running** session perform the release. It polls
    `release_kill_switch.signal`, reconciles against broker truth, verifies
    adapter and data-feed health, re-checks at commit time, and refuses (leaving
    the switch held) if any predicate fails — ADR-019, RISK_POLICY.md.
-4. Confirm: `python -m titan.cli risk status` shows `Armed`/`Active`, and the
+5. Confirm: `python -m titan.cli risk status` shows `Armed`/`Active`, and the
    session log printed `kill switch RELEASED (authorized)`.
-5. `python -m titan.cli risk release` is a read-only diagnostic. It reports the
-   held state and the correlation id you need for step 2, and exits non-zero. It
+6. `python -m titan.cli risk release` is a read-only diagnostic. It reports the
+   held state and the correlation id you need for step 3, and exits non-zero. It
    authorizes nothing: a detached process cannot reconcile, and an unverified
    risk snapshot written here would let the next session boot ready to route.
+
+### Ledger & scheduler state corruption (`ADR-039`, `ADR-040`)
+
+- **India ledger (`.titan_india_state.json`):** Missing, invalid JSON, negative quantity/price, or over-cap state (`allocated_capital_inr`) halts sleeve evaluation (`status="HALTED"`). Do not overwrite or reseed the file; archive the corrupt snapshot, diagnose cause, and restore from verified backup or explicit authorized state.
+- **Scheduler cycle ledger (`.titan_scheduler_state.json`):** Corrupt JSON fails closed with `SCHEDULER_LEDGER_CORRUPT` and zero rebalance calls. Preserve the file for audit before restoring a verified ledger snapshot.
 
 ### Event store loss recovery
 

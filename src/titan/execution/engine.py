@@ -114,14 +114,24 @@ def _parse_qty(value) -> int:
     except (TypeError, ValueError):
         return 0
 from titan.operations._metrics_integration import (
+    blocked_orders_total,
     certificate_rejections,
     broker_truth_freshness_rejections,
+    drift_count_critical,
+    drift_count_warning,
+    event_store_errors,
+    event_store_health,
+    execution_fill_delta_bps,
+    execution_mode_state,
     intents_evaluated,
     intents_rejected,
+    last_reconciliation_age_seconds,
     orders_filled,
     orders_submitted,
     orders_rejected,
+    orders_unknown,
     kill_switch_triggered,
+    risk_kill_switch_state,
     trading_state_changed,
     positions_open,
     cash_balance,
@@ -295,6 +305,26 @@ class PaperTradingEngine:
 
         self._restore_idempotency_state()
         self._restore_order_states()
+        event_store_health.set(1.0)
+        self._publish_control_state_metrics()
+
+    def _publish_control_state_metrics(self) -> None:
+        ks = self.risk_gate.kill_switch
+        if ks.blocks_routing():
+            ks_val = 2.0
+        elif ks == KillSwitchState.Released:
+            ks_val = 0.0
+        else:
+            ks_val = 1.0
+        risk_kill_switch_state.set(ks_val)
+
+        if ks.blocks_routing() or self.risk_gate.trading_state != TradingState.Active:
+            mode_val = 2.0
+        elif self.adapter is None:
+            mode_val = 0.0
+        else:
+            mode_val = 1.0
+        execution_mode_state.set(mode_val)
 
 
     def _restore_order_states(self) -> None:
@@ -618,7 +648,7 @@ class PaperTradingEngine:
             correlation_id=corr_uuid,
         ))
         self.rejections_by_instrument[instr_str] += 1
-        intents_rejected.inc()
+        intents_rejected.inc(tags={"reason": "idempotency_conflict"})
         orders_rejected.inc()
         reason = (
             f"Idempotency conflict for client_order_id {client_order_id}: "
@@ -868,12 +898,21 @@ class PaperTradingEngine:
             if raise_on_error:
                 raise
 
-        self._append_state_snapshot()
+        try:
+            self._append_state_snapshot()
+        except Exception:
+            event_store_health.set(0.0)
+            event_store_errors.inc()
+            raise
         try:
             self.risk_gate.persist_state(self._event_store)
         except Exception:
+            event_store_health.set(0.0)
+            event_store_errors.inc()
             if raise_on_error:
                 raise
+        else:
+            event_store_health.set(1.0)
 
     def _load_state(self) -> bool:
         if not self.config.state_path:
@@ -1021,19 +1060,26 @@ class PaperTradingEngine:
         # ID) is preserved so rejection and submission stay correlated.
         if not _is_uuid(corr):
             corr = str(uuid.uuid4())
-        self._event_store.append(EventEnvelope(
-            "CertificateRejected", "Execution", corr, "titan_python",
-            json.dumps({
-                "reason_code": reason_code,
-                "correlation_id": corr,
-                "instrument_id": str(intent.instrument_id),
-                "strategy_id": str(intent.strategy_id),
-                "account_id": str(intent.account_id),
-                "intent_digest": intent_digest,
-            }),
-            correlation_id=corr,
-        ))
+        try:
+            self._event_store.append(EventEnvelope(
+                "CertificateRejected", "Execution", corr, "titan_python",
+                json.dumps({
+                    "reason_code": reason_code,
+                    "correlation_id": corr,
+                    "instrument_id": str(intent.instrument_id),
+                    "strategy_id": str(intent.strategy_id),
+                    "account_id": str(intent.account_id),
+                    "intent_digest": intent_digest,
+                }),
+                correlation_id=corr,
+            ))
+        except Exception:
+            event_store_health.set(0.0)
+            event_store_errors.inc()
+            raise
         certificate_rejections.inc(tags={"reason_code": reason_code})
+        intents_rejected.inc(tags={"reason": reason_code})
+        blocked_orders_total.inc(tags={"reason": reason_code})
 
     # ------------------------------------------------------------------
     # Authoritative fill accounting (P0 U4/R1/C4).
@@ -1145,6 +1191,7 @@ class PaperTradingEngine:
         old_pos = self.portfolio.get_position(instrument_id)
         old_side = str(old_pos.side) if old_pos else "None"
         old_qty = old_pos.quantity if old_pos else 0
+        ref_price_raw = self._last_prices.get(instrument_id)
 
         self.portfolio.apply_fill(
             instrument_id=instrument_id,
@@ -1153,6 +1200,19 @@ class PaperTradingEngine:
             price=Money(price, self.config.currency),
         )
         self._last_prices[instrument_id] = price
+        try:
+            fill_f = float(price)
+            ref_f = float(ref_price_raw) if ref_price_raw is not None else 0.0
+            if (
+                math.isfinite(fill_f)
+                and math.isfinite(ref_f)
+                and fill_f > 0.0
+                and ref_f > 0.0
+            ):
+                delta_bps = abs(fill_f - ref_f) / ref_f * 10000.0
+                execution_fill_delta_bps.observe(delta_bps)
+        except (TypeError, ValueError):
+            pass
         orders_filled.inc()
         self.fills_by_instrument[instrument_id] += 1
 
@@ -1344,6 +1404,7 @@ class PaperTradingEngine:
                         sm.transition(OrderState.Unknown)
                         sm.persist_transition(self._event_store, oid, from_current,
                                               OrderState.Unknown, "startup_outcome_unknown")
+                        orders_unknown.inc()
                         adopted = True
                     except ValueError:
                         continue
@@ -1460,6 +1521,8 @@ class PaperTradingEngine:
         before risk admission and adapter routing.
         """
         if getattr(intent, "producer_kind", "") == "shadow" or "shadow" in str(getattr(intent, "strategy_id", "")).lower():
+            intents_rejected.inc(tags={"reason": "shadow_intent"})
+            blocked_orders_total.inc(tags={"reason": "shadow_intent"})
             raise ValueError("Shadow intents are strictly forbidden in the execution engine.")
             
         cert_json = getattr(intent, "certificate_ref", None)
@@ -1599,6 +1662,8 @@ class PaperTradingEngine:
                 f"BacktestAdapter, got {type(self.adapter).__name__}. Paper and live "
                 "intents must go through submit_intent with a signed certificate.")
         if getattr(intent, "producer_kind", "") == "shadow" or "shadow" in str(getattr(intent, "strategy_id", "")).lower():
+            intents_rejected.inc(tags={"reason": "shadow_intent"})
+            blocked_orders_total.inc(tags={"reason": "shadow_intent"})
             raise ValueError("Shadow intents are strictly forbidden in the execution engine.")
         return self._submit_intent_core(intent, correlation_id=correlation_id)
 
@@ -1610,7 +1675,7 @@ class PaperTradingEngine:
 
         if self._idempotency_replay_failed:
             self.rejections_by_instrument[instr_str] += 1
-            intents_rejected.inc()
+            intents_rejected.inc(tags={"reason": "idempotency_replay_failed"})
             orders_rejected.inc()
             return OrderResult(
                 accepted=False,
@@ -1690,7 +1755,7 @@ class PaperTradingEngine:
             freshness = self.broker_truth_freshness()
             if not freshness.fresh:
                 self.rejections_by_instrument[instr_str] += 1
-                intents_rejected.inc()
+                intents_rejected.inc(tags={"reason": "broker_truth_stale"})
                 reason = "Broker truth freshness gate: " + ", ".join(
                     freshness.reason_codes
                 )
@@ -1708,6 +1773,8 @@ class PaperTradingEngine:
         with self._lock:
             if not self._check_adapter_health():
                 self.rejections_by_instrument[instr_str] += 1
+                intents_rejected.inc(tags={"reason": "ADAPTER_UNHEALTHY"})
+                blocked_orders_total.inc(tags={"reason": "ADAPTER_UNHEALTHY"})
                 payload = self._rejection_payload(intent, "ADAPTER_UNHEALTHY")
                 if self.logger:
                     self.logger.warning("engine", f"{intent.side} rejected — routing prevented",
@@ -1716,6 +1783,8 @@ class PaperTradingEngine:
 
         if not TradingState.Active.accepts_intents():
             self.rejections_by_instrument[instr_str] += 1
+            intents_rejected.inc(tags={"reason": "TRADING_HALTED"})
+            blocked_orders_total.inc(tags={"reason": "TRADING_HALTED"})
             payload = self._rejection_payload(intent, "TRADING_HALTED")
             if self.logger:
                 self.logger.warning("engine", f"{intent.side} rejected — routing prevented",
@@ -1724,6 +1793,8 @@ class PaperTradingEngine:
 
         if self.risk_gate.kill_switch.blocks_routing():
             self.rejections_by_instrument[instr_str] += 1
+            intents_rejected.inc(tags={"reason": "SAFETY_KILL_SWITCH"})
+            blocked_orders_total.inc(tags={"reason": "SAFETY_KILL_SWITCH"})
             payload = self._rejection_payload(intent, "SAFETY_KILL_SWITCH")
             if self.logger:
                 self.logger.warning("engine", f"{intent.side} rejected — routing prevented",
@@ -1734,10 +1805,12 @@ class PaperTradingEngine:
         instrument = self.instruments.get(instr_id)
         if instrument is None:
             self.rejections_by_instrument[instr_str] += 1
+            intents_rejected.inc(tags={"reason": "instrument_not_registered"})
             return OrderResult(accepted=False, rejection_reason=f"Instrument is not registered: {instr_id}")
         raw = instrument.validate_order(intent.side or "BUY", int(intent.quantity), intent.price or "0")
         if raw is not None:
             self.rejections_by_instrument[instr_str] += 1
+            intents_rejected.inc(tags={"reason": "instrument_validation_failed"})
             if self.logger:
                 self.logger.warning("engine", f"Intent rejected: instrument validation: {raw}")
             return OrderResult(accepted=False, rejection_reason=f"Instrument validation failed: {raw}")
@@ -1751,7 +1824,7 @@ class PaperTradingEngine:
         cb_ok, cb_reason = self.circuit_breaker.record_intent()
         if not cb_ok:
             self.rejections_by_instrument[instr_str] += 1
-            intents_rejected.inc()
+            intents_rejected.inc(tags={"reason": "circuit_breaker"})
             if self.logger:
                 self.logger.warning("engine", f"{intent.side} rejected — circuit breaker: {cb_reason}",
                                     correlation_id=correlation_id)
@@ -1796,7 +1869,7 @@ class PaperTradingEngine:
             reason = verdict.reason_detail or str(verdict.reason)
             self._trace_decision(correlation_id, "RiskDecision",
                                  {"accepted": False, "reason": reason})
-            intents_rejected.inc()
+            intents_rejected.inc(tags={"reason": str(verdict.reason)})
             if self.logger:
                 log_risk_decision(self.logger, str(intent.instrument_id), False, reason,
                                   instrument_id=str(intent.instrument_id))
@@ -1812,7 +1885,8 @@ class PaperTradingEngine:
         # durable order artifact is created.
         if self.config.use_twap:
             self.rejections_by_instrument[instr_str] += 1
-            intents_rejected.inc()
+            intents_rejected.inc(tags={"reason": "twap_disabled"})
+            blocked_orders_total.inc(tags={"reason": "twap_disabled"})
             return OrderResult(
                 accepted=False,
                 rejection_reason="TWAP disabled (execution-integrity freeze)",
@@ -1844,7 +1918,8 @@ class PaperTradingEngine:
         # Fail closed verification
         if hasattr(approved, 'verify_risk_token') and not approved.verify_risk_token(secret_key):
             self.rejections_by_instrument[instr_str] += 1
-            intents_rejected.inc()
+            intents_rejected.inc(tags={"reason": "invalid_risk_token"})
+            blocked_orders_total.inc(tags={"reason": "invalid_risk_token"})
             return OrderResult(accepted=False, rejection_reason="Unsigned or invalid risk token")
 
         self._trace_decision(correlation_id, "ApprovedOrderIntent",
@@ -1902,6 +1977,7 @@ class PaperTradingEngine:
                     sm.persist_transition(self._event_store, client_order_id,
                                           OrderState.Submitted, OrderState.Unknown,
                                           f"broker_error_unknown_outcome: {e}")
+                    orders_unknown.inc()
                     self._order_metadata[client_order_id] = {
                         "instrument_id": str(intent.instrument_id),
                         "side": str(intent.side),
@@ -2172,6 +2248,31 @@ class PaperTradingEngine:
                 broker_positions,
                 broker_cash,
             )
+            recon_cfg = self.config.reconciliation_config or ReconciliationConfig()
+            critical_drifts = 0
+            warning_drifts = 0
+            if result.severity != ReconciliationDriftSeverity.InSync:
+                for pd in result.position_drifts:
+                    qty_drift = abs(int(getattr(pd, "quantity_drift", 0) or 0))
+                    if qty_drift <= 0:
+                        continue
+                    max_qty = max(
+                        abs(int(getattr(pd, "expected_quantity", 0) or 0)),
+                        abs(int(getattr(pd, "actual_quantity", 0) or 0)),
+                        1,
+                    )
+                    drift_fraction = qty_drift / max_qty
+                    if drift_fraction > recon_cfg.critical_drift_fraction:
+                        critical_drifts += 1
+                    elif drift_fraction > recon_cfg.warning_drift_fraction:
+                        warning_drifts += 1
+                if result.severity == ReconciliationDriftSeverity.Critical and critical_drifts == 0:
+                    critical_drifts = 1
+                elif result.severity == ReconciliationDriftSeverity.Warning and warning_drifts == 0:
+                    warning_drifts = 1
+            drift_count_critical.set(float(critical_drifts))
+            drift_count_warning.set(float(warning_drifts))
+            last_reconciliation_age_seconds.set(0.0)
             if result.severity is not None and result.severity == ReconciliationDriftSeverity.Critical:
                 if self.logger:
                     from titan.operations._logging_integration import log_reconciliation
@@ -2322,6 +2423,8 @@ class PaperTradingEngine:
                     }),
                 ))
             except Exception as e:
+                event_store_health.set(0.0)
+                event_store_errors.inc()
                 if self.logger:
                     self.logger.error("engine", f"KillSwitchTriggered append failed: {e}")
         # Snapshot save is best-effort here: the durable event is already
@@ -2333,6 +2436,7 @@ class PaperTradingEngine:
             if self.logger:
                 self.logger.error("engine", f"KillSwitchTriggered state save failed: {e}")
         kill_switch_triggered.inc()
+        self._publish_control_state_metrics()
         if self.logger:
             self.logger.warning("engine", f"Kill switch triggered: reason={reason}")
 
@@ -2351,6 +2455,8 @@ class PaperTradingEngine:
                             "reason": reason}),
             ))
         except Exception as e:
+            event_store_health.set(0.0)
+            event_store_errors.inc()
             if self.logger:
                 self.logger.error(
                     "engine",
@@ -2405,6 +2511,8 @@ class PaperTradingEngine:
                     }),
                 ))
             except Exception as e:
+                event_store_health.set(0.0)
+                event_store_errors.inc()
                 if self.logger:
                     self.logger.error("engine", f"SessionInitialized append failed: {e}")
                 raise RuntimeError(
@@ -2415,6 +2523,7 @@ class PaperTradingEngine:
             # restore the held state so an Armed in-memory gate can never
             # outlive a failed initialization.
             self.risk_gate._initialize_armed()
+            self._publish_control_state_metrics()
             try:
                 self._save_state(raise_on_error=True)
             except Exception as e:
@@ -2425,6 +2534,8 @@ class PaperTradingEngine:
 
             # Nonce committed LAST — only a fully-durable init consumes it.
             self._seen_init_nonces.add(initialization.nonce)
+            event_store_health.set(1.0)
+            self._publish_control_state_metrics()
             if self.logger:
                 self.logger.info("engine", "Session initialized (explicit, audited)")
 
@@ -2580,7 +2691,9 @@ class PaperTradingEngine:
                     }),
                 ))
             except Exception:
-                pass
+                event_store_health.set(0.0)
+                event_store_errors.inc()
+            self._publish_control_state_metrics()
             if self.logger:
                 self.logger.info("engine", "Kill switch released")
 
