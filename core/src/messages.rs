@@ -99,7 +99,7 @@ impl EventEnvelope {
 /// - trail_distance: how far the stop lags the current price once armed.
 /// Both are absolute price distances. Validation requires
 /// activation_distance >= trail_distance.
-#[pyclass(get_all)]
+#[pyclass(get_all, from_py_object)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrailingConfig {
     #[serde(deserialize_with = "crate::validation::deserialize_decimal_string")]
