@@ -9,6 +9,7 @@ use crate::types::Money;
 
 // ─── PositionSide ────────────────────────────────────────────────────────────────
 
+#[allow(clippy::clone_on_copy)]
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum PositionSide {

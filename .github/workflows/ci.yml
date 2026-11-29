@@ -34,7 +34,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install maturin pytest ruff mypy
       - run: maturin build --release --manifest-path core/Cargo.toml
-      - run: pip install target/wheels/*.whl
+      - run: pip install core/target/wheels/*.whl
       # ADVISORY (non-blocking): `mypy --strict` currently reports 387 errors
       # (117 in the execution/risk/data/backtest core). Enabling it as a hard
       # gate would turn trunk permanently red. It is reported for visibility

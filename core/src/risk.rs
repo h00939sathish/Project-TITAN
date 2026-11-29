@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 // ─── TradingState ────────────────────────────────────────────────────────────────
 
+#[allow(clippy::clone_on_copy)]
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum TradingState {
@@ -60,6 +61,7 @@ impl TradingState {
 
 // ─── KillSwitchState ─────────────────────────────────────────────────────────────
 
+#[allow(clippy::clone_on_copy)]
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum KillSwitchState {
@@ -197,6 +199,7 @@ impl Default for RiskConfig {
 
 // ─── RiskReasonCode ──────────────────────────────────────────────────────────────
 
+#[allow(clippy::clone_on_copy)]
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RiskReasonCode {
