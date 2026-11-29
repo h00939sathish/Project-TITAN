@@ -15,7 +15,7 @@ from titan.data.equities_universe import (
     build_equities_universe,
 )
 from titan.research.pead_factor import (
-    calculate_pead_factor,
+    calculate_exploratory_pead_proxy,
     calculate_quality_lowbeta_factor,
     composite_alpha_scores,
 )
@@ -41,7 +41,7 @@ def _universe() -> tuple:
 
 def test_alpaca_vs_ibkr_friction_comparison():
     univ, _ = _universe()
-    pead = calculate_pead_factor(univ.prices, event_freq_days=21, vol_window=40)
+    pead = calculate_exploratory_pead_proxy(univ.prices, event_freq_days=21, vol_window=40)
     qual = calculate_quality_lowbeta_factor(univ.prices, vol_window=40, quality_lookback=60, skip=5)
     composite = composite_alpha_scores(pead, qual)
 

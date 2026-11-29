@@ -1,3 +1,6 @@
+// PyO3 `from_py_object` macro expansion on `Copy` enums triggers `clippy::clone_on_copy` on Rust 1.100+.
+#![allow(clippy::clone_on_copy)]
+
 pub mod types;
 pub mod messages;
 pub mod event_store;

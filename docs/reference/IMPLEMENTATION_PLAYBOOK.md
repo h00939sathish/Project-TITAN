@@ -1,11 +1,11 @@
 # Implementation Playbook
 
 > **Owner:** Engineering Delivery
-> **Status:** Active — v1.0
-> **Last Review:** 2026-07-12
+> **Status:** Active — v1.1
+> **Last Review:** 2026-11-29
 > **Decision Authority:** Engineering Leadership; Risk Owner for live gates
 > **Depends On:** [GOVERNANCE.md](GOVERNANCE.md), [TESTING_STANDARD.md](TESTING_STANDARD.md), [RISK_POLICY.md](RISK_POLICY.md)
-> **Supersedes:** None
+> **Supersedes:** v1.0
 > **Review Frequency:** Quarterly; after a material release incident
 
 ## Delivery lifecycle
@@ -42,7 +42,23 @@ Start every change by identifying its owner, affected state, authority boundary,
 
 ## Deployment and rollback
 
-Deploy the identical signed/immutable artifact through isolated environments. Verify health, telemetry, risk decisions, broker connectivity, and reconciliation before enabling any strategy. Rollback means disable new intent admission, preserve facts, cancel/contain according to policy, restore a known compatible artifact/configuration, and reconcile; it never means deleting history or editing production state. A rollback plan is required before a live-impacting change starts.
+Deploy the identical signed/immutable artifact through isolated environments. Verify health, telemetry, risk decisions, broker connectivity, and reconciliation before enabling any strategy. For every release or paper-hardening acceptance run, record:
+
+- The pinned git commit SHA and immutable/signed artifact identifier
+- Exact test/runtime environment details
+- Dataset and package manifest SHA-256 hashes (e.g., `daily-rebalance.v1.json`, `us_sp50_earnings_pit_v1.json`)
+- Deterministic fake-broker end-to-end transcript and reconciliation outcome
+- Separate local test/CI check results and remote CI workflow runs (`.github/workflows/ci.yml`) — never claim a remote check that was not executed
+
+**Rollback (Task 6 fail-closed rules):**
+
+1. Set reviewed `execution_enabled` / `--live` automation to `false` (default dry-run).
+2. Keep the kill switch latched if triggered (`HALTED`).
+3. Preserve `.titan_state.db`, `.titan_india_state.json`, and `.titan_scheduler_state.json` (**never** delete events or reset state to make the dashboard look clean).
+4. Revert code, configuration, and artifacts to a known verified commit and manifest digest.
+5. Reconcile against broker truth before any authorized two-person re-enablement.
+
+A rollback plan is required before a live-impacting change starts.
 
 ## Production monitoring and reflection
 
@@ -50,4 +66,4 @@ Monitor SLOs, event lag, data freshness, risk rejections, broker errors, fill an
 
 ## Definition of done
 
-A change is done when its tests and required gate evidence are recorded, dashboards and alerts are actionable, runbooks and documents are current, rollback is verified, approvals are captured, and no policy exception remains open. The staged direction aligns with `../IMPLEMENTATION_ROADMAP.md` but is constrained by the critical changes in `../HOSTILE_REVIEW.md`.
+A change is done when its tests and required gate evidence are recorded (pinned commit/artifact, environment, dataset and manifest SHA-256 hashes, fake-broker transcript, reconciliation outcome, and separately recorded local vs. remote CI checks), operational monitoring/alerts and rollback are verified, dashboards and runbooks are current, the selected strategy is not in an absorbing negative result, no policy exception remains open, and **Architecture Council plus Risk Owner sign-off** is captured before enabling any live or paper strategy (until signed off, TITAN may produce research/shadow proposals and read-only telemetry only). The staged direction aligns with `../IMPLEMENTATION_ROADMAP.md` but is constrained by the critical changes in `../HOSTILE_REVIEW.md`.

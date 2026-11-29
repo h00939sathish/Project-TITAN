@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TITAN — Monitor</title>
+<link rel="stylesheet" href="/titan-monitor.css" />
+</head>
+<body>
+<div class="app" id="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">T</div>
+      <div class="brand-name">TITAN</div>
+      <span class="chip paper">Paper Trading</span>
+    </div>
+    <div class="top-right">
+      <div class="session">
+        <span id="sessionDot" class="dot"></span>
+        <span id="sessionLabel" class="session-label">Offline</span>
+      </div>
+      <span id="uptime" class="mono muted">—</span>
+      <button id="tweaksBtn" class="ghost" title="Tweaks">Tweaks</button>
+    </div>
+  </header>
+
+  <!-- RISK STRIP: primary signal -->
+  <section class="risk-strip" id="riskStrip">
+    <div class="risk-cell">
+      <div class="risk-label">Kill Switch</div>
+      <div id="killSwitch" class="risk-value">—</div>
+    </div>
+    <div class="risk-cell">
+      <div class="risk-label">Session</div>
+      <div id="riskSession" class="risk-value">—</div>
+    </div>
+    <div class="risk-cell">
+      <div class="risk-label">Feed Health</div>
+      <div id="feedHealth" class="risk-value">—</div>
+    </div>
+    <div class="risk-cell">
+      <div class="risk-label">Approval Gate</div>
+      <div id="approvalGate" class="risk-value">—</div>
+    </div>
+    <div class="risk-cell">
+      <div class="risk-label">Last Event</div>
+      <div id="lastEvent" class="risk-value muted">—</div>
+    </div>
+  </section>
+
+  <!-- EQUITY STRIP -->
+  <section class="equity-strip" id="equityStrip">
+    <div class="eq-cell"><div class="eq-label">Portfolio Value</div><div id="eqValue" class="eq-value">—</div></div>
+    <div class="eq-cell"><div class="eq-label">Today PnL</div><div id="eqPnl" class="eq-value">—</div></div>
+    <div class="eq-cell"><div class="eq-label">Open PnL</div><div id="eqOpen" class="eq-value">—</div></div>
+    <div class="eq-cell"><div class="eq-label">Cash</div><div id="eqCash" class="eq-value">—</div></div>
+    <div class="eq-cell"><div class="eq-label">Exposure</div><div id="eqExposure" class="eq-value">—</div></div>
+    <div class="eq-cell"><div class="eq-label">Positions</div><div id="eqPos" class="eq-value">—</div></div>
+    <div class="eq-spark"><div id="eqSpark" class="spark"></div></div>
+  </section>
+
+  <!-- MAIN GRID -->
+  <main class="grid">
+    <div class="panel span-8" id="chartPanel">
+      <div class="panel-head">
+        <span class="panel-title">Chart</span>
+        <div class="symbol-tabs" id="symbolTabs">
+          <button class="sym" data-sym="SPY">SPY</button>
+          <button class="sym" data-sym="EURUSD">EURUSD</button>
+          <button class="sym" data-sym="XAUUSD">XAUUSD</button>
+        </div>
+      </div>
+      <canvas id="chart" width="1200" height="300"></canvas>
+    </div>
+
+    <div class="panel span-4">
+      <div class="panel-head"><span class="panel-title">Engine</span></div>
+      <div class="engine-grid">
+        <div class="eg"><span class="eg-l">Signals/h</span><span id="egSignals" class="eg-v">—</span></div>
+        <div class="eg"><span class="eg-l">Intents/h</span><span id="egIntents" class="eg-v">—</span></div>
+        <div class="eg"><span class="eg-l">Fills/h</span><span id="egFills" class="eg-v">—</span></div>
+        <div class="eg"><span class="eg-l">Rejects/h</span><span id="egRejects" class="eg-v">—</span></div>
+      </div>
+      <div class="flow">
+        <div class="flow-bar"><span class="flow-label">Signals</span><span id="flowSignals" class="flow-val mono">0</span><div class="track"><div id="flowSignalsBar" class="fill blue"></div></div></div>
+        <div class="flow-bar"><span class="flow-label">Risk Approved</span><span id="flowApproved" class="flow-val mono">0</span><div class="track"><div id="flowApprovedBar" class="fill green"></div></div></div>
+        <div class="flow-bar"><span class="flow-label">Filled</span><span id="flowFilled" class="flow-val mono">0</span><div class="track"><div id="flowFilledBar" class="fill green2"></div></div></div>
+      </div>
+    </div>
+
+    <div class="panel span-6">
+      <div class="panel-head"><span class="panel-title">Positions</span><span class="panel-sub mono" id="posCount"></span></div>
+      <table class="table" id="positionsTable">
+        <thead><tr><th>Instrument</th><th>Side</th><th>Qty</th><th>Entry</th><th>Mark</th><th>Cost Basis</th><th>PnL</th></tr></thead>
+        <tbody id="positionsBody"></tbody>
+      </table>
+      <div id="positionsEmpty" class="empty">No open positions — fund the account to begin paper trading.</div>
+    </div>
+
+    <div class="panel span-6">
+      <div class="panel-head"><span class="panel-title">Strategies</span></div>
+      <div id="strategiesBody" class="strat-list"></div>
+      <div id="strategiesEmpty" class="empty">No strategies deployed yet.</div>
+    </div>
+
+    <div class="panel span-4">
+      <div class="panel-head"><span class="panel-title">Research Pipeline</span></div>
+      <div class="res-row"><span>Qualified</span><b id="resQ" class="up mono">0</b></div>
+      <div class="res-row"><span>Watchlist</span><b id="resW" class="amber mono">0</b></div>
+      <div class="res-row"><span>Failed</span><b id="resF" class="down mono">0</b></div>
+      <div class="res-row"><span>Runs</span><b id="resRuns" class="mono">0</b></div>
+      <div id="resBest" class="res-best dim">No qualified candidates yet.</div>
+    </div>
+
+    <div class="panel span-4">
+      <div class="panel-head"><span class="panel-title">Distribution</span></div>
+      <div id="distBody" class="dist-list"></div>
+    </div>
+
+    <div class="panel span-4">
+      <div class="panel-head"><span class="panel-title">Lifecycle</span></div>
+      <div id="lifecycleBody" class="lc-list"></div>
+    </div>
+
+    <div class="panel span-12">
+      <div class="panel-head"><span class="panel-title">Activity</span></div>
+      <div id="activityBody" class="activity"></div>
+    </div>
+
+    <div class="panel span-12">
+      <div class="panel-head"><span class="panel-title">Logs</span></div>
+      <div id="logBody" class="log"></div>
+    </div>
+  </main>
+
+  <footer class="foot">
+    <span id="sourceBadge" class="chip chip-data">Offline</span>
+    <span id="dataStamp" class="muted mono">—</span>
+  </footer>
+
+</div>
+
+<!-- Tweaks drawer -->
+<div id="tweaksPanel" class="tweaks" hidden>
+  <h3>Tweaks</h3>
+  <label>Density <select id="density"><option value="compact">Compact</option><option value="comfortable">Comfortable</option></select></label>
+  <label>Theme <select id="themeSel"><option value="dark">Dark</option><option value="black">Black</option><option value="light">Light</option></select></label>
+  <label>Motion <select id="motionSel"><option value="on">On</option><option value="off">Off</option></select></label>
+  <button id="tweaksClose" class="ghost">Close</button>
+</div>
+
+<script src="/titan-monitor.js"></script>
+</body>
+</html>

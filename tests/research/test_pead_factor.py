@@ -1,15 +1,22 @@
 """Unit tests for the PEAD + Quality factor engine."""
 
+import hashlib
+from datetime import date
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from titan.research.pead_factor import (
     TIER_1_MIN_CAPITAL,
+    PitDataProvenanceError,
+    calculate_exploratory_pead_proxy,
     calculate_pead_factor,
     calculate_quality_lowbeta_factor,
     composite_alpha_scores,
     generate_target_weights,
+    verify_pit_earnings_provenance,
 )
 
 
@@ -63,14 +70,96 @@ def test_calculate_pead_factor_with_events(sample_prices: pd.DataFrame, sample_e
     assert post_event["SYM_00"] > post_event["SYM_01"]
 
 
-def test_calculate_pead_factor_fallback_without_events(sample_prices: pd.DataFrame):
-    scores = calculate_pead_factor(sample_prices, events_df=None, event_freq_days=20, vol_window=20)
+def test_calculate_pead_factor_rejects_missing_empty_malformed_events(
+    sample_prices: pd.DataFrame, sample_events: pd.DataFrame
+):
+    with pytest.raises(PitDataProvenanceError) as missing_exc:
+        calculate_pead_factor(sample_prices, events_df=None)
+    assert missing_exc.value.reason_code == "PIT_EVENTS_MISSING"
+
+    with pytest.raises(PitDataProvenanceError) as empty_exc:
+        calculate_pead_factor(sample_prices, events_df=sample_events.iloc[0:0])
+    assert empty_exc.value.reason_code == "PIT_EVENTS_EMPTY"
+
+    bad_cols = sample_events.drop(columns=["sue_price_deflated"])
+    with pytest.raises(PitDataProvenanceError) as bad_cols_exc:
+        calculate_pead_factor(sample_prices, events_df=bad_cols)
+    assert bad_cols_exc.value.reason_code == "PIT_EVENTS_MALFORMED"
+
+    unmatched = sample_events.copy()
+    unmatched["effective_trade_date"] = "1999-01-04"
+    with pytest.raises(PitDataProvenanceError) as unmatched_exc:
+        calculate_pead_factor(sample_prices, events_df=unmatched)
+    assert unmatched_exc.value.reason_code == "PIT_EVENTS_MALFORMED"
+
+
+def test_verify_pit_earnings_provenance_checksum_and_staleness(
+    sample_prices: pd.DataFrame, sample_events: pd.DataFrame, tmp_path
+):
+    events_path = tmp_path / "pit_events.parquet"
+    sample_events.to_parquet(events_path)
+    digest = hashlib.sha256(events_path.read_bytes()).hexdigest()
+    last_date = sample_prices.index[-1].strftime("%Y-%m-%d")
+
+    valid_manifest = SimpleNamespace(
+        coverage_to=last_date,
+        checksums={events_path.name: digest},
+    )
+    verified = verify_pit_earnings_provenance(
+        sample_prices,
+        sample_events,
+        manifest=valid_manifest,
+        events_path=events_path,
+    )
+    assert len(verified) == len(sample_events)
+
+    bad_digest_manifest = SimpleNamespace(
+        coverage_to=last_date,
+        checksums={events_path.name: "0" * 64},
+    )
+    with pytest.raises(PitDataProvenanceError) as digest_exc:
+        verify_pit_earnings_provenance(
+            sample_prices,
+            sample_events,
+            manifest=bad_digest_manifest,
+            events_path=events_path,
+        )
+    assert digest_exc.value.reason_code == "PIT_DIGEST_MISMATCH"
+
+    with pytest.raises(PitDataProvenanceError) as missing_file_exc:
+        verify_pit_earnings_provenance(
+            sample_prices,
+            sample_events,
+            manifest=valid_manifest,
+            events_path=tmp_path / "does_not_exist.parquet",
+        )
+    assert missing_file_exc.value.reason_code == "PIT_EVENTS_MISSING"
+
+    stale_manifest = SimpleNamespace(
+        coverage_to="2023-03-01",
+        checksums={events_path.name: digest},
+    )
+    with pytest.raises(PitDataProvenanceError) as stale_exc:
+        verify_pit_earnings_provenance(
+            sample_prices,
+            sample_events,
+            manifest=stale_manifest,
+            events_path=events_path,
+            max_stale_trading_days=2,
+            reference_date=date(2023, 5, 19),
+        )
+    assert stale_exc.value.reason_code == "PIT_DATA_STALE"
+
+
+def test_exploratory_pead_proxy_is_explicitly_non_qualifying(sample_prices: pd.DataFrame):
+    assert getattr(calculate_exploratory_pead_proxy, "can_qualify", None) is False
+    scores = calculate_exploratory_pead_proxy(sample_prices, event_freq_days=20, vol_window=20)
     assert scores.shape == sample_prices.shape
     assert (scores.index == sample_prices.index).all()
 
 
-def test_composite_alpha_scores(sample_prices: pd.DataFrame):
-    pead = calculate_pead_factor(sample_prices, events_df=None, event_freq_days=20, vol_window=20)
+def test_composite_alpha_scores(sample_prices: pd.DataFrame, sample_events: pd.DataFrame):
+    pead = calculate_pead_factor(sample_prices, events_df=sample_events, holding_days=20)
     qual = calculate_quality_lowbeta_factor(sample_prices, vol_window=20, quality_lookback=40, skip=5)
 
     composite = composite_alpha_scores(pead, qual, weight_pead=0.5, weight_quality=0.5)

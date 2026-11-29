@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "strategy_id": "daily-rebalance",
+  "package_version": "1.0.0",
+  "files": [
+    {
+      "path": "scripts/run_live_paper_session.py",
+      "sha256": "6d4fa09644541ee8fbfded437ea5bdb1e4a29c4371f75a267005fc003efa451e"
+    },
+    {
+      "path": "src/titan/data/equities_universe.py",
+      "sha256": "5d5f4df791b7696b11128d99629e689c8be68b938a8e3285187a4997a0d0e978"
+    },
+    {
+      "path": "src/titan/operations/daily_rebalance.py",
+      "sha256": "ee37dec5de98f67c3c0a3a47d65e54485a7d07bd4f6629b1631c43be90633b79"
+    },
+    {
+      "path": "src/titan/research/equities_event_screen_009.py",
+      "sha256": "ef24dc154d518d7158f38de1cbdb155230252293f2cbce1f2a24513a4009ca9b"
+    },
+    {
+      "path": "src/titan/research/factors.py",
+      "sha256": "fe665987248433a3318e0b0d3e67d0e8af68dd1187c7c8c06ef9bfd810cc38ac"
+    },
+    {
+      "path": "src/titan/research/pead_factor.py",
+      "sha256": "7a66eee1862737a3c9ad2b34b847092d82db83df6ab8b25019ea559f43def2be"
+    },
+    {
+      "path": "src/titan/risk/alpaca_compliance.py",
+      "sha256": "8c43a33a8d901f389b11a67ba9b69167d8442dc8305dac116e247485ece6a570"
+    }
+  ],
+  "package_digest": "951c358d9b70028bdcd967f82a6cafd359b979aaf8d6eee8431bf569af669e3e"
+}

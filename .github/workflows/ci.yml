@@ -14,6 +14,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
@@ -34,7 +37,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install maturin pytest ruff mypy
       - run: maturin build --release --manifest-path core/Cargo.toml
-      - run: pip install target/wheels/*.whl
+      - run: pip install core/target/wheels/*.whl
+      - name: Stage built extension in src/titan for pytest pythonpath
+        run: python -c "import glob, os, shutil, sysconfig; [shutil.copy2(p, 'src/titan/') for d in {sysconfig.get_path('platlib'), sysconfig.get_path('purelib')} if d for p in glob.glob(os.path.join(d, 'titan', '_core*'))]"
       # ADVISORY (non-blocking): `mypy --strict` currently reports 387 errors
       # (117 in the execution/risk/data/backtest core). Enabling it as a hard
       # gate would turn trunk permanently red. It is reported for visibility

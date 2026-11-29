@@ -102,6 +102,19 @@ class BrokerBalanceSnapshot:
     timestamp: str
 
 
+@dataclass(frozen=True)
+class BrokerTruthFreshness:
+    """Age verdict for the positions and cash snapshots used by risk checks."""
+
+    positions_age_seconds: Optional[float]
+    cash_age_seconds: Optional[float]
+    reason_codes: tuple[str, ...] = ()
+
+    @property
+    def fresh(self) -> bool:
+        return not self.reason_codes
+
+
 @dataclass
 class QuoteSnapshot:
     instrument_id: str
@@ -167,6 +180,9 @@ class OrderResult:
     fills: list[BrokerFill] = field(default_factory=list)
     position: Optional[object] = None
     cash_balance: Optional[object] = None
+    # True when the broker outcome is unknown (e.g. a submit timeout): the order
+    # may be live, so callers must not send anything further for that cycle.
+    ambiguous: bool = False
 
 
 class AdapterError(Exception):

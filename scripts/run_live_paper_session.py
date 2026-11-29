@@ -1,94 +1,234 @@
 """Project TITAN — Live Alpaca Paper Trading Session Driver.
 
-Connects to the Alpaca Paper Trading account (PA33BCWZ2NX8), inspects live positions,
-evaluates PEAD + Quality factor rankings, and executes/stages rebalance orders
-under full compliance gate protection.
+Reads the Alpaca Paper account through the canonical broker adapter, evaluates
+PEAD + Quality factor rankings, and submits rebalance proposals only through
+PaperTradingEngine (ADR-028: certificate -> RiskGate -> adapter -> events ->
+portfolio -> reconciliation).
+
+Dry-run mode is strictly non-executable: it evaluates and prints planned
+proposals only and constructs neither a broker adapter nor a PaperTradingEngine.
+Paper mode (--live) requires a non-empty durable state_path, an explicitly
+configured positive finite TITAN_BROKER_TRUTH_MAX_AGE_SECONDS, a verified
+checked-in daily-rebalance package manifest, an already-initialized non-halted
+risk state, and valid signed execution certificates.
 """
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import sys
-from decimal import Decimal
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any, Callable, Optional
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from dotenv import load_dotenv
 import pandas as pd
-from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import OrderSide, TimeInForce, OrderType
-from alpaca.trading.requests import LimitOrderRequest
 
+from titan._core import (
+    ContractType,
+    Instrument,
+    InstrumentId,
+    Money,
+    ReconciliationConfig,
+    ReconciliationDriftSeverity,
+    RiskConfig,
+)
 from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
 from titan.data.equities_universe import EquitiesUniverseManifest, build_equities_universe
-from titan.execution.alpaca_batch import AlpacaBatchDispatcher, BatchOrderIntent
-from titan.operations.daily_rebalance import DailyRebalanceOrchestrator
+from titan.execution import PaperConfig, PaperTradingEngine, create_broker_paper_adapter
+from titan.operations._metrics_integration import (
+    broker_truth_freshness_rejections,
+    paper_runner_preflight_rejections,
+    pit_provenance_rejections,
+)
+from titan.operations.daily_rebalance import DailyRebalanceOrchestrator, RebalanceSummary
 from titan.research.equities_event_screen_009 import load_pit_earnings_events
-from titan.risk.alpaca_compliance import AlpacaComplianceGate
+from titan.research.pead_factor import (
+    PitDataProvenanceError,
+    verify_pit_earnings_provenance,
+    verify_pit_file_digest,
+)
+from titan.strategies.package_manifest import StrategyPackageManifest
 
 MANIFEST_PATH = _REPO_ROOT / "research" / "equities" / "manifests" / "us_sp50_earnings_pit_v1.json"
 EVENTS_PATH = _REPO_ROOT / "research" / "equities" / "data" / "us_sp50_earnings_events_v1.parquet"
 CACHE_DIR = _REPO_ROOT / "research_data" / "intraday_5m"
+DAILY_REBALANCE_PACKAGE_MANIFEST_PATH = (
+    _REPO_ROOT / "research" / "strategies" / "manifests" / "daily-rebalance.v1.json"
+)
+_REQUIRED_PACKAGE_PATHS = (
+    "scripts/run_live_paper_session.py",
+    "src/titan/data/equities_universe.py",
+    "src/titan/operations/daily_rebalance.py",
+    "src/titan/research/equities_event_screen_009.py",
+    "src/titan/research/factors.py",
+    "src/titan/research/pead_factor.py",
+    "src/titan/risk/alpaca_compliance.py",
+)
 
 
-class LiveAlpacaBrokerClient:
-    """Wrapper around Alpaca TradingClient for order execution in paper mode."""
-
-    def __init__(self, client: TradingClient):
-        self.client = client
-        self.dispatched_orders = []
-
-    def place_order(self, intent: BatchOrderIntent):
-        side = OrderSide.BUY if intent.side.lower() in ("buy", "buy_to_cover") else OrderSide.SELL
-        req = LimitOrderRequest(
-            symbol=intent.symbol,
-            qty=intent.shares,
-            side=side,
-            time_in_force=TimeInForce.DAY,
-            limit_price=float(intent.target_price),
+def resolve_daily_rebalance_package_digest() -> str:
+    """Verify the checked-in daily-rebalance package manifest and return its digest."""
+    try:
+        manifest = StrategyPackageManifest.load_verified(
+            DAILY_REBALANCE_PACKAGE_MANIFEST_PATH,
+            repository_root=_REPO_ROOT,
+            expected_strategy_id="daily-rebalance",
+            required_paths=_REQUIRED_PACKAGE_PATHS,
         )
-        order = self.client.submit_order(req)
-        self.dispatched_orders.append(order)
-        return order
+    except ValueError as exc:
+        paper_runner_preflight_rejections.inc(tags={"reason_code": "PROVENANCE_BLOCKER"})
+        raise RuntimeError(
+            f"PROVENANCE_BLOCKER: invalid daily-rebalance package manifest: {exc}"
+        ) from exc
+    return manifest.package_digest
 
 
-def run_live_paper_rebalance(dry_run: bool = True):
-    load_dotenv()
-    api_key = os.environ.get("APCA_API_KEY_ID")
-    secret_key = os.environ.get("APCA_API_SECRET_KEY")
+def _daily_rebalance_certificate_refs() -> Optional[dict[tuple[str, str], str]]:
+    """Parse and normalize TITAN_EXEC_CERT_REFS keyed by SYMBOL|SIDE."""
+    raw = os.environ.get("TITAN_EXEC_CERT_REFS")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        paper_runner_preflight_rejections.inc(tags={"reason_code": "INVALID_CERT_REFS"})
+        raise ValueError(
+            "TITAN_EXEC_CERT_REFS must be valid JSON mapping SYMBOL|SIDE to certificate objects"
+        ) from exc
+    if not isinstance(parsed, dict):
+        paper_runner_preflight_rejections.inc(tags={"reason_code": "INVALID_CERT_REFS"})
+        raise ValueError(
+            "TITAN_EXEC_CERT_REFS must be a JSON object mapping SYMBOL|SIDE to certificate objects"
+        )
 
-    if not api_key or not secret_key:
-        raise ValueError("APCA_API_KEY_ID and APCA_API_SECRET_KEY must be set in .env")
+    normalized: dict[tuple[str, str], str] = {}
+    for raw_key, cert_obj in parsed.items():
+        if not isinstance(raw_key, str) or "|" not in raw_key:
+            paper_runner_preflight_rejections.inc(tags={"reason_code": "INVALID_CERT_REFS"})
+            raise ValueError(
+                f"TITAN_EXEC_CERT_REFS key {raw_key!r} must have format SYMBOL|SIDE"
+            )
+        sym, side = raw_key.split("|", 1)
+        sym_norm = sym.strip().upper()
+        side_norm = side.strip().upper()
+        if not sym_norm or not side_norm or not isinstance(cert_obj, dict):
+            paper_runner_preflight_rejections.inc(tags={"reason_code": "INVALID_CERT_REFS"})
+            raise ValueError(
+                f"TITAN_EXEC_CERT_REFS entry for {raw_key!r} must map to a certificate object"
+            )
+        normalized[(sym_norm, side_norm)] = json.dumps(
+            cert_obj, sort_keys=True, separators=(",", ":")
+        )
+    return normalized
 
-    client = TradingClient(api_key, secret_key, paper=True)
-    account = client.get_account()
-    positions = client.get_all_positions()
-    clock = client.get_clock()
 
-    print("=" * 78)
-    print("PROJECT TITAN — LIVE ALPACA PAPER SESSION")
-    print("=" * 78)
-    print(f"Account:         {account.account_number} ({account.status})")
-    print(f"Portfolio Value: ${float(account.portfolio_value):,.2f}")
-    print(f"Equity:          ${float(account.equity):,.2f}")
-    print(f"Cash:            ${float(account.cash):,.2f}")
-    print(f"Buying Power:    ${float(account.buying_power):,.2f}")
-    print(f"Current Time:    {clock.timestamp} (Market Open: {clock.is_open})")
-    print(f"Mode:            {'DRY-RUN (Preflight Validation)' if dry_run else 'LIVE PAPER SUBMISSION'}")
-    print("-" * 78)
+def _parse_broker_truth_max_age() -> float:
+    raw = os.environ.get("TITAN_BROKER_TRUTH_MAX_AGE_SECONDS")
+    if raw is None or not raw.strip():
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "MISSING_BROKER_TRUTH_MAX_AGE"}
+        )
+        raise RuntimeError(
+            "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS must be explicitly configured to a positive finite value"
+        )
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "INVALID_BROKER_TRUTH_MAX_AGE"}
+        )
+        raise RuntimeError(
+            "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS must be a positive finite number"
+        ) from exc
+    if not math.isfinite(value) or value <= 0:
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "INVALID_BROKER_TRUTH_MAX_AGE"}
+        )
+        raise RuntimeError(
+            "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS must be a positive finite number"
+        )
+    return value
 
-    # Map current live positions
-    current_positions = {p.symbol: int(p.qty) for p in positions}
-    print(f"Current Holdings ({len(current_positions)} symbols):")
-    for sym, qty in current_positions.items():
-        print(f"  {sym:<6}: {qty:>4} shares")
 
-    # Load factor price matrix
-    manifest = EquitiesUniverseManifest.load(MANIFEST_PATH)
+def _parse_etb_symbols(raw: Optional[str]) -> tuple[str, ...]:
+    if not raw or not raw.strip():
+        return ()
+    return tuple(sym.strip().upper() for sym in raw.split(",") if sym.strip())
+
+
+def _parse_max_gross_exposure_override() -> Optional[Decimal]:
+    raw = os.environ.get("TITAN_MAX_GROSS_EXPOSURE_USD")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        val = Decimal(raw.strip())
+    except InvalidOperation as exc:
+        raise ValueError("TITAN_MAX_GROSS_EXPOSURE_USD must be a positive number") from exc
+    if not val.is_finite() or val <= Decimal("0"):
+        raise ValueError("TITAN_MAX_GROSS_EXPOSURE_USD must be a positive finite number")
+    return val
+
+
+def _parse_pit_max_stale_trading_days() -> Optional[int]:
+    raw = os.environ.get("TITAN_PIT_MAX_STALE_TRADING_DAYS")
+    if raw is None or not raw.strip():
+        return None
+    stripped = raw.strip()
+    if stripped.lower() in ("true", "false") or not stripped.isdigit():
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "INVALID_PIT_MAX_STALE_DAYS"}
+        )
+        raise RuntimeError(
+            "TITAN_PIT_MAX_STALE_TRADING_DAYS must be a positive integer"
+        )
+    value = int(stripped)
+    if value <= 0:
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "INVALID_PIT_MAX_STALE_DAYS"}
+        )
+        raise RuntimeError(
+            "TITAN_PIT_MAX_STALE_TRADING_DAYS must be a positive integer"
+        )
+    return value
+
+
+def _load_verified_pit_events(
+    manifest: EquitiesUniverseManifest,
+    *,
+    max_stale_trading_days: Optional[int],
+    reference_date: Any,
+) -> pd.DataFrame:
+    verify_pit_file_digest(manifest, EVENTS_PATH)
+    try:
+        events_df = load_pit_earnings_events(EVENTS_PATH)
+    except Exception as exc:
+        raise PitDataProvenanceError(
+            f"PIT_EVENTS_MALFORMED: failed to read PIT events file: {exc}",
+            reason_code="PIT_EVENTS_MALFORMED",
+        ) from exc
+    return verify_pit_earnings_provenance(
+        pd.DataFrame(),
+        events_df,
+        manifest=manifest,
+        events_path=EVENTS_PATH,
+        max_stale_trading_days=max_stale_trading_days,
+        reference_date=reference_date,
+    )
+
+
+def _configured_account_id() -> str:
+    return os.environ.get("TITAN_ACCOUNT_ID", "").strip() or "paper-1"
+
+
+def _load_universe_prices(manifest: EquitiesUniverseManifest) -> tuple[Any, pd.DataFrame, dict[str, float]]:
     events_df = load_pit_earnings_events(EVENTS_PATH)
-
     series_map = {}
     for sym in manifest.universe:
         p = CACHE_DIR / f"{sym}_5m.parquet"
@@ -101,49 +241,283 @@ def run_live_paper_rebalance(dry_run: bool = True):
 
     universe = build_equities_universe(series_map, manifest)
     prices_df = universe.prices
-    current_prices = {sym: float(prices_df[sym].iloc[-1]) for sym in prices_df.columns}
+    current_prices = {
+        sym: round(float(prices_df[sym].iloc[-1]), 2) for sym in prices_df.columns
+    }
+    return events_df, prices_df, current_prices
 
-    # Setup orchestrator
-    gate = AlpacaComplianceGate()
-    broker_adapter = LiveAlpacaBrokerClient(client) if not dry_run else None
 
-    orchestrator = DailyRebalanceOrchestrator(
-        compliance_gate=gate,
-        broker_client=broker_adapter,
-        pacing_delay_seconds=0.10,
-    )
-
-    total_equity = float(account.equity)
-    print("\nEvaluating Compliance & Factor Engine...", flush=True)
-
-    summary = orchestrator.execute_daily_cycle(
-        prices_df=prices_df,
-        current_positions=current_positions,
-        current_prices=current_prices,
-        account_equity=total_equity,
-        events_df=events_df,
-        etb_symbols=list(prices_df.columns),
-        top_k=5,
-        bottom_k=5,
-    )
-
+def _print_summary(
+    *,
+    account_id: str,
+    total_equity: float,
+    dry_run: bool,
+    summary: RebalanceSummary,
+    etb_symbols: tuple[str, ...],
+) -> None:
+    print("=" * 78)
+    print("PROJECT TITAN — LIVE ALPACA PAPER SESSION")
+    print("=" * 78)
+    print(f"Account:         {account_id}")
+    print(f"Equity:          ${total_equity:,.2f}")
+    print(f"Mode:            {'DRY-RUN (no admission)' if dry_run else 'LIVE PAPER SUBMISSION'}")
     print("-" * 78)
     print(f"Compliance Gate: {'APPROVED' if summary.compliance_approved else 'REJECTED'}")
     print(f"Operational Tier: Tier {summary.tier} (Equity: ${total_equity:,.2f})")
-    print(f"Orders Computed:  {len(summary.dispatched_orders)} orders")
+    print(
+        f"Planned Orders:   {len(summary.planned_orders)}"
+        f" | Authorized: {summary.orders_authorized}"
+        f" | Dispatched: {summary.orders_dispatched}"
+        f" | Rejected: {summary.orders_rejected}"
+    )
+    for reason in summary.rejection_reasons:
+        print(f"  REJECTED {reason}")
 
     cost_model = AlpacaEquityCostModel.standard_retail()
     est_friction = Decimal("0.00")
+    etb_set = {s.upper() for s in etb_symbols}
 
     print("\nPlanned Rebalance Orders:")
-    for o in summary.dispatched_orders:
-        cost = cost_model.calculate_cost(side=o["side"], shares=o["shares"], price=o["price"], is_etb=True)
+    for order in summary.planned_orders:
+        cost = cost_model.calculate_cost(
+            side=order["side"],
+            shares=order["shares"],
+            price=order["price"],
+            is_etb=order["symbol"].upper() in etb_set,
+        )
         est_friction += cost.total_friction_usd
-        print(f"  {o['side'].upper():<5} {o['shares']:>4} shs {o['symbol']:<5} @ ${o['price']:>7.2f} (Notional: ${o['notional']:>8.2f}) | Friction: ${cost.total_friction_usd:.4f} (Comm: $0.00)")
+        print(
+            f"  {order['side'].upper():<5} {order['shares']:>4} shs {order['symbol']:<5} "
+            f"@ ${order['price']:>7.2f} (Notional: ${order['notional']:>8.2f}) "
+            f"| Friction: ${cost.total_friction_usd:.4f} (Comm: $0.00)"
+        )
 
-    print(f"\nTotal Estimated Batch Friction: ${est_friction:.2f} ($0 Commission, $0 ETB Borrow)")
+    print(f"\nTotal Estimated Batch Friction: ${est_friction:.2f} ($0 Commission)")
     print("=" * 78)
-    return summary
+
+
+def run_live_paper_rebalance(
+    dry_run: bool = True,
+    *,
+    adapter_factory: Optional[Callable[[str, str], Any]] = None,
+) -> RebalanceSummary:
+    load_dotenv()
+
+    account_id = _configured_account_id()
+    etb_symbols = _parse_etb_symbols(os.environ.get("TITAN_ETB_SYMBOLS"))
+    max_pit_stale = _parse_pit_max_stale_trading_days()
+    reference_date = datetime.now(timezone.utc).date() if max_pit_stale is not None else None
+
+    if dry_run:
+        manifest = EquitiesUniverseManifest.load(MANIFEST_PATH)
+        try:
+            verified_events = _load_verified_pit_events(
+                manifest,
+                max_stale_trading_days=max_pit_stale,
+                reference_date=reference_date,
+            )
+            events_df, prices_df, current_prices = _load_universe_prices(manifest)
+            if events_df is None:
+                events_df = verified_events
+        except PitDataProvenanceError as exc:
+            pit_provenance_rejections.inc(tags={"reason_code": exc.reason_code})
+            total_equity = float(os.environ.get("TITAN_DRY_RUN_EQUITY", "100000"))
+            summary = RebalanceSummary(
+                timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                account_equity=total_equity,
+                tier=2 if total_equity < 30000.0 else 1,
+                gross_exposure=0.0,
+                net_exposure=0.0,
+                compliance_approved=False,
+                rejection_reasons=(f"{exc.reason_code}: {exc}",),
+                orders_authorized=0,
+                orders_rejected=0,
+                orders_dispatched=0,
+                dispatched_orders=(),
+                planned_orders=(),
+            )
+            _print_summary(
+                account_id=account_id,
+                total_equity=total_equity,
+                dry_run=True,
+                summary=summary,
+                etb_symbols=etb_symbols,
+            )
+            return summary
+
+        total_equity = float(os.environ.get("TITAN_DRY_RUN_EQUITY", "100000"))
+        orchestrator = DailyRebalanceOrchestrator(
+            engine=None,
+            account_id=account_id,
+        )
+        summary = orchestrator.execute_daily_cycle(
+            prices_df=prices_df,
+            current_positions={},
+            current_prices=current_prices,
+            account_equity=total_equity,
+            events_df=events_df,
+            etb_symbols=etb_symbols,
+            top_k=5,
+            bottom_k=5,
+            pit_manifest=manifest,
+            pit_events_path=EVENTS_PATH,
+            max_pit_stale_trading_days=max_pit_stale,
+            reference_date=reference_date,
+        )
+        _print_summary(
+            account_id=account_id,
+            total_equity=total_equity,
+            dry_run=True,
+            summary=summary,
+            etb_symbols=etb_symbols,
+        )
+        return summary
+
+    # Paper mode preflights — all must pass BEFORE broker adapter construction.
+    state_path = os.environ.get("TITAN_STATE_PATH", ".titan_state.json")
+    if not state_path or not state_path.strip():
+        paper_runner_preflight_rejections.inc(tags={"reason_code": "MISSING_STATE_PATH"})
+        raise ValueError("Paper mode requires a non-empty durable state_path (TITAN_STATE_PATH)")
+
+    max_age_seconds = _parse_broker_truth_max_age()
+    gross_exposure_override = _parse_max_gross_exposure_override()
+    package_digest = resolve_daily_rebalance_package_digest()
+    certificate_refs = _daily_rebalance_certificate_refs()
+    certificate_ref = os.environ.get("TITAN_EXEC_CERT_REF") or None
+
+    manifest = EquitiesUniverseManifest.load(MANIFEST_PATH)
+    try:
+        _load_verified_pit_events(
+            manifest,
+            max_stale_trading_days=max_pit_stale,
+            reference_date=reference_date,
+        )
+    except PitDataProvenanceError as exc:
+        pit_provenance_rejections.inc(tags={"reason_code": exc.reason_code})
+        paper_runner_preflight_rejections.inc(tags={"reason_code": exc.reason_code})
+        raise RuntimeError(f"{exc.reason_code}: {exc}") from exc
+
+    api_key = os.environ.get("APCA_API_KEY_ID", "")
+    secret_key = os.environ.get("APCA_API_SECRET_KEY", "")
+    adapter = (
+        adapter_factory(api_key, secret_key)
+        if adapter_factory is not None
+        else create_broker_paper_adapter()
+    )
+
+    initial_gross = str(gross_exposure_override or Decimal("100000"))
+    risk_config = RiskConfig(
+        instrument_eligibility=list(manifest.universe),
+        max_order_notional=Money("50000", "USD"),
+        max_order_quantity=1000,
+        max_position_size=5000,
+        max_gross_exposure=Money(initial_gross, "USD"),
+        max_drawdown_fraction=0.10,
+        max_daily_loss=Money("5000", "USD"),
+        data_freshness_threshold_ms=5000,
+        clock_skew_tolerance_ms=100,
+    )
+    paper_config = PaperConfig(
+        risk_config=risk_config,
+        reconciliation_config=ReconciliationConfig(),
+        currency="USD",
+        starting_capital="100000",
+        account_id=account_id,
+        state_path=state_path,
+        broker_truth_max_age_seconds=max_age_seconds,
+    )
+    engine = PaperTradingEngine(paper_config, adapter)
+
+    try:
+        engine.start(sync_from_broker=True)
+        recon_result = engine.reconcile()
+        if getattr(recon_result, "severity", None) == ReconciliationDriftSeverity.Critical:
+            paper_runner_preflight_rejections.inc(
+                tags={"reason_code": "CRITICAL_RECONCILIATION_DRIFT"}
+            )
+            raise RuntimeError("Critical reconciliation drift detected; routing halted")
+
+        freshness = engine.broker_truth_freshness()
+        if not freshness.fresh:
+            for code in freshness.reason_codes:
+                broker_truth_freshness_rejections.inc(tags={"reason_code": code})
+            raise RuntimeError(
+                "Broker truth freshness check failed: " + ", ".join(freshness.reason_codes)
+            )
+
+        if engine.risk_gate.kill_switch.blocks_routing():
+            paper_runner_preflight_rejections.inc(tags={"reason_code": "RISK_STATE_HALTED"})
+            raise RuntimeError("Risk state is halted; automated paper routing blocked")
+        trading_state = getattr(engine.risk_gate, "trading_state", None)
+        if trading_state is not None and not trading_state.accepts_intents():
+            paper_runner_preflight_rejections.inc(tags={"reason_code": "TRADING_STATE_HALTED"})
+            raise RuntimeError("Risk state is halted; trading state is not active")
+
+        events_df, prices_df, current_prices = _load_universe_prices(manifest)
+        for symbol in prices_df.columns:
+            engine.register_instrument(
+                Instrument(
+                    InstrumentId(symbol, "STOCK"),
+                    "0.01",
+                    1,
+                    "1.0",
+                    ContractType.Stock,
+                    "USD",
+                    2,
+                )
+            )
+
+        if hasattr(engine, "update_price"):
+            for sym, px in current_prices.items():
+                engine.update_price(sym, px)
+
+        status = engine.status()
+        total_equity = float(status.portfolio_value.amount)
+        if gross_exposure_override is None and hasattr(engine.risk_gate, "config"):
+            cfg = engine.risk_gate.config
+            sized_max = max(Decimal("100000"), Decimal(str(total_equity)))
+            cfg.max_gross_exposure = Money(str(sized_max), "USD")
+            engine.risk_gate.config = cfg
+
+        current_positions: dict[str, int] = {}
+        for sym, pos in engine.portfolio.positions.items():
+            qty = int(pos.quantity)
+            if qty <= 0:
+                continue
+            side_str = str(pos.side).upper()
+            current_positions[sym] = -qty if "SHORT" in side_str else qty
+
+        orchestrator = DailyRebalanceOrchestrator(
+            engine=engine,
+            certificate_ref=certificate_ref,
+            account_id=account_id,
+            strategy_package_digest=package_digest,
+            certificate_refs=certificate_refs,
+        )
+        summary = orchestrator.execute_daily_cycle(
+            prices_df=prices_df,
+            current_positions=current_positions,
+            current_prices=current_prices,
+            account_equity=total_equity,
+            events_df=events_df,
+            etb_symbols=etb_symbols,
+            top_k=5,
+            bottom_k=5,
+            pit_manifest=manifest,
+            pit_events_path=EVENTS_PATH,
+            max_pit_stale_trading_days=max_pit_stale,
+            reference_date=reference_date,
+        )
+        _print_summary(
+            account_id=account_id,
+            total_equity=total_equity,
+            dry_run=False,
+            summary=summary,
+            etb_symbols=etb_symbols,
+        )
+        return summary
+    finally:
+        engine.stop()
 
 
 if __name__ == "__main__":

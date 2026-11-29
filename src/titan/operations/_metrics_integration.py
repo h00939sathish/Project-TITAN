@@ -16,6 +16,7 @@ intents_evaluated = _REGISTRY.counter("intents_evaluated")
 intents_rejected = _REGISTRY.counter("intents_rejected")
 kill_switch_triggered = _REGISTRY.counter("kill_switch_triggered")
 trading_state_changed = _REGISTRY.counter("trading_state_changed")
+risk_kill_switch_state = _REGISTRY.gauge("risk.kill_switch_state")  # 0.0 released, 1.0 armed, 2.0 triggered/halted
 
 # Portfolio metrics
 positions_open = _REGISTRY.gauge("positions_open")
@@ -27,10 +28,23 @@ drawdown_fraction = _REGISTRY.gauge("drawdown_fraction")
 orders_submitted = _REGISTRY.counter("orders_submitted")
 orders_filled = _REGISTRY.counter("orders_filled")
 orders_rejected = _REGISTRY.counter("orders_rejected")
+certificate_rejections = _REGISTRY.counter("execution.certificate_rejections")
+broker_truth_freshness_rejections = _REGISTRY.counter(
+    "execution.broker_truth_freshness_rejections"
+)
+paper_runner_preflight_rejections = _REGISTRY.counter(
+    "execution.paper_runner_preflight_rejections"
+)
 orders_cancelled = _REGISTRY.counter("orders_cancelled")
 orders_unknown = _REGISTRY.counter("orders_unknown")
 order_latency_seconds = _REGISTRY.histogram("order_latency_seconds")
 fill_price_basis_fallbacks = _REGISTRY.counter("fill_price_basis_fallbacks")
+execution_mode_state = _REGISTRY.gauge("execution.mode_state")  # 0.0 read_only/dry_run, 1.0 paper, 2.0 halted
+execution_fill_delta_bps = _REGISTRY.histogram("execution.fill_delta_bps")
+
+# Event store health metrics
+event_store_health = _REGISTRY.gauge("event_store.health")  # 1.0 healthy, 0.0 degraded/error
+event_store_errors = _REGISTRY.counter("event_store.errors")
 
 
 # Reconciliation metrics
@@ -48,4 +62,21 @@ shadow_trades_total = _REGISTRY.counter("shadow_trades_total")
 blocked_orders_total = _REGISTRY.counter("blocked_orders_total")
 gate_rejections_total = _REGISTRY.counter("gate_rejections_total")
 qualification_age_days = _REGISTRY.gauge("qualification_age_days")
+
+# Data provenance & sleeve telemetry metrics (ADR-039)
+pit_provenance_rejections = _REGISTRY.counter("data.pit_provenance_rejections")
+data_pit_digest_valid = _REGISTRY.gauge("data.pit_digest_valid")  # 1.0 valid, 0.0 invalid/missing
+sleeve_telemetry_failures = _REGISTRY.counter("sleeve.telemetry_failures")
+
+# Scheduler session & idempotency metrics (ADR-040)
+scheduler_cycle_skips = _REGISTRY.counter("scheduler.cycle_skips")
+scheduler_cycle_duplicates = _REGISTRY.counter("scheduler.cycle_duplicates")
+scheduler_cycle_executions = _REGISTRY.counter("scheduler.cycle_executions")
+
+# Dashboard telemetry & authority metrics (ADR-041)
+dashboard_requests_total = _REGISTRY.counter("dashboard.requests_total")
+dashboard_telemetry_errors = _REGISTRY.counter("dashboard.telemetry_errors")
+dashboard_blocked_control_attempts = _REGISTRY.counter(
+    "dashboard.blocked_control_attempts"
+)
 

@@ -1,8 +1,8 @@
 # TradeIntent Specification
 
 > **Owner:** Strategy Runtime
-> **Status:** Active — Phase -1
-> **Last Review:** 2026-07-13
+> **Status:** Active — P2a execution-certificate addendum accepted; base Phase -1 contract retained
+> **Last Review:** 2026-11-25
 > **Supersedes:** None
 > **Implemented in:** Phase B (core/src/messages.rs)
 
@@ -37,6 +37,24 @@ absolute price terms (no strategy-side assumption about broker mechanics):
 | `stop_price` | Initial protective stop (loss side) | optional decimal string |
 | `take_profit_price` | Initial profit target | optional decimal string |
 | `trailing` | Trailing controller `(activation_distance, trail_distance)` | `activation >= trail` (strict `ValueError`, code `trailing_activation_less_than_distance`) |
+
+For paper execution, `certificate_ref` identifies one signed promotion
+certificate scoped to this exact intent. A multi-order rebalance supplies one
+certificate per proposed order, selected by symbol and side. The engine may
+preflight all references before dispatch to prevent certificate-scope errors
+from causing a partial batch; preflight is read-only and does not authorize an
+order or consume its nonce. `PaperTradingEngine.submit_intent` must re-verify
+the signature, expiry, digest, and scope immediately before deterministic risk
+admission. Nonce-bearing certificates authorize at most one broker submission
+attempt. A nonce must be omitted or be a non-empty string; any other value is
+invalid even when signed. The engine reserves the nonce atomically and records it durably in
+`OrderSubmitted` before adapter contact; a rejection before that event leaves
+the nonce unused. Once submission begins, later broker failures can still leave
+earlier orders working; the cycle halts and requires broker reconciliation.
+
+During startup recovery, a malformed persisted certificate nonce in an
+`OrderSubmitted` event triggers the persistent kill switch; recovery never
+silently discards it.
 
 Producer responsibility: the strategy emits signal + exit levels (e.g. ATR ×
 multiple); the bridge attaches them to the intent; the engine/adapter owns
@@ -118,3 +136,8 @@ All stages share a `correlation_id` that links the originating MarketEvent throu
 ## Failure behavior
 
 Stale data and expired intent are normal operational outcomes, not errors. See `FAILURE_MATRIX.md`.
+
+## P2a approval record
+
+- The per-intent certificate and read-only batch-preflight requirements are governed by accepted ADR-028 and the P2a paper-only daily-rebalance approval recorded in `Execution.spec.md`.
+- No certificate is created, modified, or issued by the runner; missing, malformed, invalid, expired, replayed, or out-of-scope references fail closed and produce durable reason-coded engine rejection events. The current registry has no trusted revocation source, so this remains a release blocker: do not enable certificate-backed execution until revocation checking is specified and wired.

@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "ibapi>=9.81",
     "pandas",
+    "pyarrow",
     "numpy",
     "scipy",
     "pydantic",
