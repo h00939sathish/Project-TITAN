@@ -61,6 +61,36 @@ Incidents are detected through:
    authorizes nothing: a detached process cannot reconcile, and an unverified
    risk snapshot written here would let the next session boot ready to route.
 
+### Revocation bundle expired, stale, tampered, or rollback detected (ADR-042)
+
+**Symptoms:** `CERTIFICATE_REVOC*` reason codes in `execution.certificate_rejections`
+or `execution.paper_runner_preflight_rejections`; engine refuses to route intents.
+
+| Reason code | Cause | Immediate action |
+|---|---|---|
+| `CERTIFICATE_REVOCATION_STALE` | `expires_at` in the past, or list age exceeds `TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS` | Issue a fresh signed list with a future `expires_at` using `scripts/revoke_certificate.py`; ensure `TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS` is long enough for your rotation cadence |
+| `CERTIFICATE_REVOCATION_INVALID` | JSON parse failure, bad signature, wrong version, non-UTC timestamp, or non-hex digest in bundle — OR revocation watermark replay failed on start | Inspect file at `TITAN_EXEC_REVOCATION_PATH`; re-issue a correctly signed bundle; **do NOT delete `.titan_state.db`** to clear the watermark |
+| `CERTIFICATE_REVOCATION_UNAVAILABLE` | File missing/unreadable, public key absent or malformed, or event-store failure when persisting the watermark | Confirm file path, permissions, and `TITAN_EXEC_REVOCATION_PUBKEY`; check `event_store.health`; re-issue the bundle if necessary |
+| `CERTIFICATE_REVOCATION_ROLLBACK` | On-disk sequence ≤ durable high-water mark (rollback or replay attack detected) | Issue a new signed list with `--sequence` strictly greater than the current watermark; **never** restore an older bundle |
+| `CERTIFICATE_REVOKED` | Certificate's digest, nonce, content digest, or strategy ID appears in the active revocation list | Revocation is intentional; if erroneous, issue a new signed list that does not include the entry (new sequence required) |
+
+**Recovery steps:**
+
+1. Identify the reason code from logs or metrics.
+2. Issue a corrected revocation bundle:
+   ```bash
+   python scripts/revoke_certificate.py \
+       --private-key-hex <32-byte-priv-hex> \
+       --out-file $TITAN_EXEC_REVOCATION_PATH \
+       --expires-at <future-UTC-ISO8601> \
+       --public-key-hex $TITAN_EXEC_REVOCATION_PUBKEY
+   ```
+3. Confirm `execution.paper_runner_preflight_rejections` stops incrementing.
+4. If the kill switch was latched (`CERTIFICATE_REVOCATION_INVALID` / watermark
+   replay failed), re-initialize the session via the two-person authorization process
+   before resuming routing.
+5. Preserve corrupted/tampered bundles and `.titan_state.db` for forensic audit.
+
 ### Ledger & scheduler state corruption (`ADR-039`, `ADR-040`)
 
 - **India ledger (`.titan_india_state.json`):** Missing, invalid JSON, negative quantity/price, or over-cap state (`allocated_capital_inr`) halts sleeve evaluation (`status="HALTED"`). Do not overwrite or reseed the file; archive the corrupt snapshot, diagnose cause, and restore from verified backup or explicit authorized state.

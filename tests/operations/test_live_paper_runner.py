@@ -94,6 +94,27 @@ def patched_runner(monkeypatch, tmp_path, prices_df):
     monkeypatch.setenv("APCA_API_SECRET_KEY", "test-secret")
     monkeypatch.setenv("TITAN_STATE_PATH", str(tmp_path / "paper_state.json"))
     monkeypatch.setenv("TITAN_BROKER_TRUTH_MAX_AGE_SECONDS", "30")
+
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from titan.research.promotion_certificate import create_signed_revocation_list
+
+    rev_priv = ed25519.Ed25519PrivateKey.generate()
+    rev_now = datetime.now(timezone.utc)
+    rev_list = create_signed_revocation_list(
+        rev_priv,
+        sequence=1,
+        issued_at=(rev_now - timedelta(seconds=5)).isoformat(),
+        expires_at=(rev_now + timedelta(hours=1)).isoformat(),
+    )
+    rev_path = tmp_path / "revocation_list.json"
+    rev_path.write_text(rev_list.to_json(), encoding="utf-8")
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_PATH", str(rev_path))
+    monkeypatch.setenv(
+        "TITAN_EXEC_REVOCATION_PUBKEY",
+        rev_priv.public_key().public_bytes_raw().hex(),
+    )
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS", "3600")
+
     monkeypatch.delenv("TITAN_PIT_MAX_STALE_TRADING_DAYS", raising=False)
     monkeypatch.delenv("TITAN_EXEC_CERT_REFS", raising=False)
     monkeypatch.delenv("TITAN_EXEC_CERT_REF", raising=False)
@@ -757,6 +778,7 @@ def test_real_engine_armed_e2e_pipeline_submits_with_deterministic_client_order_
     from titan.execution.engine import PaperConfig, PaperTradingEngine
     from titan.research.promotion_certificate import (
         create_signed_certificate,
+        create_signed_revocation_list,
         execution_scope_parameters,
     )
     import uuid
@@ -767,6 +789,24 @@ def test_real_engine_armed_e2e_pipeline_submits_with_deterministic_client_order_
     monkeypatch.setenv(
         "TITAN_EXEC_PUBKEY", private_key.public_key().public_bytes_raw().hex()
     )
+    rev_key = ed25519.Ed25519PrivateKey.from_private_bytes(
+        b"TITAN_TEST_REVOCATION_32_BYTES!!"
+    )
+    now = datetime.now(timezone.utc)
+    rev_bundle = create_signed_revocation_list(
+        rev_key,
+        sequence=1,
+        issued_at=(now - timedelta(seconds=10)).isoformat(),
+        expires_at=(now + timedelta(hours=1)).isoformat(),
+    )
+    rev_bundle_path = tmp_path / "e2e_revocation_list.json"
+    rev_bundle_path.write_text(rev_bundle.to_json(), encoding="utf-8")
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_PATH", str(rev_bundle_path))
+    monkeypatch.setenv(
+        "TITAN_EXEC_REVOCATION_PUBKEY",
+        rev_key.public_key().public_bytes_raw().hex(),
+    )
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS", "3600")
     state_path = tmp_path / "armed_paper_state.json"
     account_id = "acct-e2e"
     monkeypatch.setenv("TITAN_STATE_PATH", str(state_path))
@@ -963,3 +1003,206 @@ def test_paper_mode_pit_max_stale_trading_days_enforced_before_adapter(
 
     assert adapter_calls == []
     assert fake_engines == []
+
+
+def test_paper_mode_revocation_preflight_blocks_before_adapter(
+    patched_runner, fake_engines, monkeypatch, tmp_path
+):
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from titan.operations._metrics_integration import get_registry
+    from titan.research.promotion_certificate import create_signed_revocation_list
+
+    adapter_calls = []
+
+    def _no_adapter(*args):
+        adapter_calls.append(args)
+        return RecordingAdapter()
+
+    rev_priv = ed25519.Ed25519PrivateKey.generate()
+    rev_pub_hex = rev_priv.public_key().public_bytes_raw().hex()
+    now = datetime.now(timezone.utc)
+
+    # 1. Missing revocation path
+    monkeypatch.delenv("TITAN_EXEC_REVOCATION_PATH", raising=False)
+    with pytest.raises(RuntimeError, match="MISSING_REVOCATION_SOURCE"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    # 2. Missing and invalid revocation pubkey
+    valid_path = tmp_path / "valid_rev.json"
+    valid_path.write_text(
+        create_signed_revocation_list(
+            rev_priv,
+            sequence=1,
+            issued_at=(now - timedelta(seconds=5)).isoformat(),
+            expires_at=(now + timedelta(hours=1)).isoformat(),
+        ).to_json(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_PATH", str(valid_path))
+    monkeypatch.delenv("TITAN_EXEC_REVOCATION_PUBKEY", raising=False)
+    with pytest.raises(RuntimeError, match="MISSING_REVOCATION_PUBKEY"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_PUBKEY", "not-valid-hex")
+    with pytest.raises(RuntimeError, match="INVALID_REVOCATION_PUBKEY"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_PUBKEY", rev_pub_hex)
+
+    # 3. Missing and invalid max age
+    monkeypatch.delenv("TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS", raising=False)
+    with pytest.raises(RuntimeError, match="TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    for bad_age in ("0", "-5", "abc", "nan"):
+        monkeypatch.setenv("TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS", bad_age)
+        with pytest.raises(RuntimeError, match="TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS"):
+            runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS", "60")
+
+    # 4. Unreadable/missing revocation file
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_PATH", str(tmp_path / "does_not_exist.json"))
+    with pytest.raises(RuntimeError, match="CERTIFICATE_REVOCATION_UNAVAILABLE"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    # 5. Tampered/invalid revocation file
+    tampered_path = tmp_path / "tampered_rev.json"
+    tampered_payload = json.loads(valid_path.read_text(encoding="utf-8"))
+    tampered_payload["sequence"] = 99
+    tampered_path.write_text(json.dumps(tampered_payload), encoding="utf-8")
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_PATH", str(tampered_path))
+    with pytest.raises(RuntimeError, match="CERTIFICATE_REVOCATION_INVALID"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    # 6. Stale revocation file (expired and exceeded max age)
+    stale_path = tmp_path / "stale_rev.json"
+    stale_path.write_text(
+        create_signed_revocation_list(
+            rev_priv,
+            sequence=2,
+            issued_at=(now - timedelta(hours=2)).isoformat(),
+            expires_at=(now + timedelta(hours=1)).isoformat(),
+        ).to_json(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_PATH", str(stale_path))
+    with pytest.raises(RuntimeError, match="CERTIFICATE_REVOCATION_STALE"):
+        runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_no_adapter)
+
+    assert adapter_calls == []
+    assert fake_engines == []
+    snapshot = get_registry().snapshot_metrics()
+    for reason in (
+        "MISSING_REVOCATION_SOURCE",
+        "MISSING_REVOCATION_PUBKEY",
+        "INVALID_REVOCATION_PUBKEY",
+        "MISSING_REVOCATION_MAX_AGE",
+        "INVALID_REVOCATION_MAX_AGE",
+        "CERTIFICATE_REVOCATION_UNAVAILABLE",
+        "CERTIFICATE_REVOCATION_INVALID",
+        "CERTIFICATE_REVOCATION_STALE",
+    ):
+        assert any(
+            m.name == "execution.paper_runner_preflight_rejections"
+            and m.tags == {"reason_code": reason}
+            for m in snapshot
+        )
+
+
+def test_real_engine_armed_e2e_revoked_certificate_blocks_submission(
+    patched_runner, monkeypatch, tmp_path
+):
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from fixtures.session_init import initialize_fresh
+    from titan._core import Money, ReconciliationConfig, RiskConfig
+    from titan.execution.engine import PaperConfig, PaperTradingEngine
+    from titan.research.promotion_certificate import (
+        create_signed_certificate,
+        create_signed_revocation_list,
+        execution_scope_parameters,
+    )
+
+    cert_key = ed25519.Ed25519PrivateKey.generate()
+    rev_key = ed25519.Ed25519PrivateKey.generate()
+    monkeypatch.setenv(
+        "TITAN_EXEC_PUBKEY", cert_key.public_key().public_bytes_raw().hex()
+    )
+    monkeypatch.setenv(
+        "TITAN_EXEC_REVOCATION_PUBKEY", rev_key.public_key().public_bytes_raw().hex()
+    )
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS", "3600")
+
+    state_path = tmp_path / "revoked_e2e_state.json"
+    account_id = "acct-revoked-e2e"
+    monkeypatch.setenv("TITAN_STATE_PATH", str(state_path))
+    monkeypatch.setenv("TITAN_ACCOUNT_ID", account_id)
+    monkeypatch.setenv("TITAN_MAX_GROSS_EXPOSURE_USD", "150000")
+
+    init_engine = PaperTradingEngine(
+        PaperConfig(
+            risk_config=RiskConfig(
+                list(SYMBOLS),
+                Money("50000", "USD"),
+                1000,
+                5000,
+                Money("150000", "USD"),
+                0.10,
+                Money("5000", "USD"),
+                5000,
+                100,
+            ),
+            reconciliation_config=ReconciliationConfig(),
+            currency="USD",
+            starting_capital="120000",
+            account_id=account_id,
+            state_path=str(state_path),
+            broker_truth_max_age_seconds=30.0,
+        ),
+        RecordingAdapter(cash="120000"),
+    )
+    initialize_fresh(init_engine)
+    init_engine.stop()
+
+    now = datetime.now(timezone.utc)
+    rev_list = create_signed_revocation_list(
+        rev_key,
+        sequence=1,
+        issued_at=(now - timedelta(seconds=5)).isoformat(),
+        expires_at=(now + timedelta(hours=1)).isoformat(),
+        revoked_strategy_ids=("daily-rebalance",),
+        reason="emergency_revoke",
+    )
+    rev_path = tmp_path / "revoked_list.json"
+    rev_path.write_text(rev_list.to_json(), encoding="utf-8")
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_PATH", str(rev_path))
+
+    package_digest = runner.resolve_daily_rebalance_package_digest()
+    refs = {}
+    for symbol in SYMBOLS:
+        for side in ("BUY", "SELL"):
+            cert = create_signed_certificate(
+                cert_key,
+                "daily-rebalance",
+                "2099-01-01T00:00:00Z",
+                content_digest=package_digest,
+                parameters=execution_scope_parameters(
+                    instrument=symbol,
+                    side=side,
+                    max_quantity=1000,
+                    account=account_id,
+                    order_types=["LIMIT"],
+                ),
+                nonce=f"rev-e2e-{symbol}-{side}",
+            )
+            refs[f"{symbol}|{side}"] = cert.__dict__
+    monkeypatch.setenv("TITAN_EXEC_CERT_REFS", json.dumps(refs))
+
+    adapter = RecordingAdapter(cash="120000")
+    summary = runner.run_live_paper_rebalance(
+        dry_run=False,
+        adapter_factory=lambda k, s: adapter,
+    )
+    assert summary.orders_dispatched == 0
+    assert summary.orders_rejected > 0
+    assert adapter.placed == []

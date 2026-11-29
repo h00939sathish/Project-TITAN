@@ -49,7 +49,12 @@ from titan.risk.session_initialization import (
     SessionInitialization,
     validate as validate_initialization,
 )
-from titan.research.promotion_certificate import PromotionCertificateRegistry, Certificate
+from titan.research.promotion_certificate import (
+    Certificate,
+    CertificateRevocationError,
+    PromotionCertificateRegistry,
+    _validate_positive_finite,
+)
 from titan.risk.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
 
 # Broker status -> terminal order state. Cancellation, rejection and expiry are
@@ -180,19 +185,18 @@ class PaperConfig:
     # Audit: engine.py:736 previously hardcoded fees=Money("0") regardless of config.
     commission_bps: str = "0"
     spread_bps: str = "0"
+    revocation_list_path: Optional[str] = None
+    revocation_public_key_hex: Optional[str] = None
+    revocation_max_age_seconds: Optional[float] = None
+    require_revocation_source: bool = False
 
     def __post_init__(self) -> None:
-        maximum_age = self.broker_truth_max_age_seconds
-        if maximum_age is None:
-            return
-        if (
-            isinstance(maximum_age, bool)
-            or not isinstance(maximum_age, (int, float))
-            or not math.isfinite(float(maximum_age))
-            or float(maximum_age) <= 0
-        ):
-            raise ValueError("broker_truth_max_age_seconds must be finite and positive")
-        self.broker_truth_max_age_seconds = float(maximum_age)
+        self.broker_truth_max_age_seconds = _validate_positive_finite(
+            self.broker_truth_max_age_seconds, "broker_truth_max_age_seconds"
+        )
+        self.revocation_max_age_seconds = _validate_positive_finite(
+            self.revocation_max_age_seconds, "revocation_max_age_seconds"
+        )
 
 
 @dataclass
@@ -246,7 +250,47 @@ class PaperTradingEngine:
         
         # Load registry for certificate verification
         pub_key = os.environ.get("TITAN_EXEC_PUBKEY", None)
-        self.certificate_registry = PromotionCertificateRegistry(public_key_hex=pub_key)
+        if config.revocation_list_path is not None:
+            rev_path = config.revocation_list_path
+        else:
+            env_rev_path = os.environ.get("TITAN_EXEC_REVOCATION_PATH")
+            rev_path = env_rev_path.strip() if (env_rev_path and env_rev_path.strip()) else None
+
+        if config.revocation_public_key_hex is not None:
+            rev_pub = config.revocation_public_key_hex
+        else:
+            env_rev_pub = os.environ.get("TITAN_EXEC_REVOCATION_PUBKEY")
+            rev_pub = env_rev_pub.strip() if (env_rev_pub and env_rev_pub.strip()) else None
+
+        if config.revocation_max_age_seconds is not None:
+            rev_max_age = config.revocation_max_age_seconds
+        else:
+            raw_rev_max_age = os.environ.get("TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS")
+            if raw_rev_max_age is not None and raw_rev_max_age.strip():
+                try:
+                    parsed_rev_max_age = float(raw_rev_max_age.strip())
+                except ValueError as exc:
+                    raise ValueError(
+                        "TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS must be finite and positive"
+                    ) from exc
+                rev_max_age = _validate_positive_finite(
+                    parsed_rev_max_age, "TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS"
+                )
+            else:
+                rev_max_age = None
+
+        env_req_rev = os.environ.get("TITAN_REQUIRE_CERT_REVOCATION", "").strip().lower()
+        req_rev = bool(
+            config.require_revocation_source
+            or env_req_rev in ("1", "true", "yes", "on")
+        )
+        self.certificate_registry = PromotionCertificateRegistry(
+            public_key_hex=pub_key,
+            revocation_list_path=rev_path,
+            revocation_public_key_hex=rev_pub,
+            revocation_max_age_seconds=rev_max_age,
+            require_revocation_source=req_rev,
+        )
         
         self._seen_init_nonces: set[str] = set()
         # A nonce-bearing certificate authorizes one broker submission attempt.
@@ -301,9 +345,13 @@ class PaperTradingEngine:
         self._in_flight_idempotency_keys: dict[str, str] = {}
         self._order_broker_ids: dict[str, BrokerOrderId] = {}
         self._idempotency_replay_failed: bool = False
+        self._revocation_watermark_lock = threading.Lock()
+        self._revocation_high_water_seq: int = 0
+        self._revocation_replay_failed: bool = False
         self._submit_tls = threading.local()
 
         self._restore_idempotency_state()
+        self._restore_revocation_watermark()
         self._restore_order_states()
         event_store_health.set(1.0)
         self._publish_control_state_metrics()
@@ -393,6 +441,44 @@ class PaperTradingEngine:
                 with self._cert_nonce_lock:
                     self._seen_cert_nonces.add(nonce)
 
+    def _restore_revocation_watermark(self) -> None:
+        """Restore the persisted revocation sequence high-water mark from durable events."""
+        try:
+            events = self._event_store.replay_by_type("RevocationWatermarkUpdated")
+        except Exception as exc:
+            self._revocation_replay_failed = True
+            if self.logger:
+                self.logger.error("engine", f"Failed to replay RevocationWatermarkUpdated events: {exc}")
+            self.trigger_kill_switch(reason="revocation_watermark_replay_failed")
+            return
+
+        max_seq = 0
+        for event in events:
+            try:
+                payload = json.loads(event.payload)
+                if not isinstance(payload, dict):
+                    raise ValueError("RevocationWatermarkUpdated payload must be an object")
+                seq = payload.get("sequence")
+                if type(seq) is not int or seq < 1:
+                    raise ValueError("RevocationWatermarkUpdated sequence must be a positive int")
+                if seq > max_seq:
+                    max_seq = seq
+            except Exception as exc:
+                self._revocation_replay_failed = True
+                if self.logger:
+                    self.logger.error("engine", f"Malformed RevocationWatermarkUpdated payload: {exc}")
+                self.trigger_kill_switch(reason="revocation_watermark_replay_failed")
+                return
+
+        with self._revocation_watermark_lock:
+            self._revocation_replay_failed = False
+            if max_seq > self._revocation_high_water_seq:
+                self._revocation_high_water_seq = max_seq
+            if self._revocation_high_water_seq > 0:
+                current_min = self.certificate_registry._min_revocation_sequence
+                if current_min is None or self._revocation_high_water_seq > current_min:
+                    self.certificate_registry._min_revocation_sequence = self._revocation_high_water_seq
+
     def start(self, sync_from_broker: bool = False) -> Session:
         # Dry-run mode: no adapter → no broker contact, create a synthetic session.
         if self.adapter is None:
@@ -413,6 +499,7 @@ class PaperTradingEngine:
             self._session = self.adapter.authenticate()
         loaded = self._replay_state_from_events() or self._load_state()
         self._restore_certificate_nonces()
+        self._restore_revocation_watermark()
         self._restore_order_states()
         # P0 U1/T8: resolve orders persisted non-terminally by a crash — the
         # broker is queried by idempotency key; nothing is resent or guessed.
@@ -1524,7 +1611,16 @@ class PaperTradingEngine:
             intents_rejected.inc(tags={"reason": "shadow_intent"})
             blocked_orders_total.inc(tags={"reason": "shadow_intent"})
             raise ValueError("Shadow intents are strictly forbidden in the execution engine.")
-            
+
+        if self._revocation_replay_failed:
+            self._record_certificate_rejection(
+                intent, correlation_id, "CERTIFICATE_REVOCATION_INVALID"
+            )
+            raise CertificateRevocationError(
+                "CERTIFICATE_REVOCATION_INVALID",
+                "Revocation watermark replay failed; refusing certificate validation.",
+            )
+
         cert_json = getattr(intent, "certificate_ref", None)
         if not cert_json:
             self._record_certificate_rejection(intent, correlation_id, "CERTIFICATE_MISSING")
@@ -1539,9 +1635,62 @@ class PaperTradingEngine:
                 not isinstance(cert_nonce, str) or not cert_nonce
             ):
                 raise ValueError("Invalid certificate nonce")
+        except CertificateRevocationError as e:
+            self._record_certificate_rejection(intent, correlation_id, e.reason_code)
+            raise
         except Exception as e:
             self._record_certificate_rejection(intent, correlation_id, "CERTIFICATE_INVALID")
             raise ValueError(f"Execution certificate verification failed: {str(e)}")
+
+        if self.config.require_revocation_source or getattr(
+            self.certificate_registry, "_revocation_required", False
+        ):
+            with self._revocation_watermark_lock:
+                try:
+                    rev_list = self.certificate_registry.check_certificate_revocation(
+                        cert,
+                        min_sequence=self._revocation_high_water_seq or None,
+                    )
+                except CertificateRevocationError as e:
+                    self._record_certificate_rejection(intent, correlation_id, e.reason_code)
+                    raise
+                if rev_list is not None and rev_list.sequence > self._revocation_high_water_seq:
+                    try:
+                        self._event_store.append(EventEnvelope(
+                            "RevocationWatermarkUpdated",
+                            "Execution",
+                            str(uuid.uuid4()),
+                            "titan_python",
+                            json.dumps({
+                                "sequence": rev_list.sequence,
+                                "issued_at": rev_list.issued_at,
+                            }),
+                        ))
+                    except Exception as exc:
+                        event_store_health.set(0.0)
+                        event_store_errors.inc()
+                        try:
+                            self._record_certificate_rejection(
+                                intent,
+                                correlation_id,
+                                "CERTIFICATE_REVOCATION_UNAVAILABLE",
+                            )
+                        except Exception:
+                            certificate_rejections.inc(
+                                tags={"reason_code": "CERTIFICATE_REVOCATION_UNAVAILABLE"}
+                            )
+                            intents_rejected.inc(
+                                tags={"reason": "CERTIFICATE_REVOCATION_UNAVAILABLE"}
+                            )
+                            blocked_orders_total.inc(
+                                tags={"reason": "CERTIFICATE_REVOCATION_UNAVAILABLE"}
+                            )
+                        raise CertificateRevocationError(
+                            "CERTIFICATE_REVOCATION_UNAVAILABLE",
+                            f"Failed to persist revocation watermark update: {exc}",
+                        ) from exc
+                    self._revocation_high_water_seq = rev_list.sequence
+                    self.certificate_registry._min_revocation_sequence = rev_list.sequence
 
         # A valid signature is not sufficient if it authorizes another package
         # (or does not bind a package at all). The resolver supplies the
