@@ -1315,3 +1315,103 @@ def test_conflicting_persisted_order_submitted_digests_fail_closed_on_init(tmp_p
     assert restarted.adapter.submissions == []
     restarted.stop()
 
+
+def test_broker_submit_exception_is_flagged_ambiguous_and_not_resent(
+    tmp_path, sign_uncertified_intents
+):
+    """A broker submit exception has an unknown outcome: flagged, parked, not resent.
+
+    The rebalance orchestrator halts a cycle on ``OrderResult.ambiguous``; that flag
+    must come from the engine's real UNKNOWN path, not from string matching.
+    """
+    from types import SimpleNamespace
+
+    from titan._core import ContractType, Instrument, OrderState
+    from tests.fixtures.session_init import initialize_fresh
+
+    class TimeoutAdapter:
+        def __init__(self):
+            self.placements = 0
+
+        def authenticate(self):
+            from titan.execution._broker_types import AdapterSessionState
+
+            return SimpleNamespace(
+                session_id=str(uuid.uuid4()),
+                state=AdapterSessionState.DISCONNECTED,
+                created_at=datetime.now(timezone.utc).isoformat(),
+            )
+
+        def place_order(self, intent):
+            self.placements += 1
+            raise TimeoutError("broker submit timeout")
+
+        def heartbeat(self):
+            return SimpleNamespace(connected=True)
+
+        def positions(self, account_id):
+            return SimpleNamespace(positions=[])
+
+        def holdings(self, account_id):
+            return SimpleNamespace(cash=Money("100000", "USD"))
+
+        def query_order(self, order_id):
+            return None
+
+        def save_order_count_state(self):
+            return {"count": 0, "last_client_order_id": ""}
+
+    adapter = TimeoutAdapter()
+    engine = PaperTradingEngine(
+        PaperConfig(
+            risk_config=RiskConfig(
+                ["AAPL"],
+                Money("50000", "USD"),
+                1000, 5000,
+                Money("100000", "USD"),
+                0.10,
+                Money("5000", "USD"),
+                5000, 100,
+            ),
+            currency="USD",
+            starting_capital="100000",
+            account_id="paper-1",
+            state_path=str(tmp_path / "ambiguous.json"),
+        ),
+        adapter,
+    )
+    engine.register_instrument(
+        Instrument(InstrumentId("AAPL", "STOCK"), "0.01", 1, "1.0", ContractType.Stock, "USD", 2)
+    )
+    initialize_fresh(engine)
+    engine.start(sync_from_broker=False)
+
+    intent = TradeIntent(
+        strategy_id="test-strategy",
+        strategy_package_digest="test-digest",
+        account_id="paper-1",
+        instrument_id="AAPL",
+        side="BUY",
+        quantity="100",
+        order_type="MARKET",
+        time_in_force="DAY",
+        risk_profile_version="1.0",
+        market_data_timestamp=datetime.now(timezone.utc).isoformat(),
+        price="150.0",
+        certificate_ref=None,
+    )
+    cycle_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "paper-1:daily-rebalance:2026-11-25"))
+
+    result = engine.submit_intent(intent, correlation_id=cycle_id)
+    assert result.accepted is False
+    assert result.ambiguous is True
+    assert adapter.placements == 1
+    assert engine.risk_gate.kill_switch.blocks_routing() is True
+    assert any(sm.current == OrderState.Unknown for sm in engine.order_states.values())
+
+    # A retry must never resend into a possibly live order.
+    again = engine.submit_intent(intent, correlation_id=cycle_id)
+    assert again.accepted is False
+    assert adapter.placements == 1
+    engine.stop()
+

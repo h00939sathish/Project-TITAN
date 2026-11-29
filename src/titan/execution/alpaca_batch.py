@@ -4,6 +4,11 @@ Coordinates multi-asset factor portfolio rebalances while strictly adhering to:
 - Alpaca REST rate limits (100ms pacing)
 - AlpacaComplianceGate validation (PDT buffer, ETB shorts, holding periods)
 - Council capital tiers ($30k L/S threshold)
+
+This module plans and pre-screens proposals only. Broker submission happens
+exclusively through the injected ``admission`` callable
+(``PaperTradingEngine.submit_intent``, ADR-028). With no admission path every
+proposal is rejected and no broker is contacted.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ class BatchOrderIntent:
     is_etb: bool = True
     order_type: str = "limit"
     time_in_force: str = "day"
+    certificate_ref: Optional[str] = None
 
 
 @dataclass
@@ -44,6 +50,9 @@ class BatchExecutionReceipt:
     rejections: List[Tuple[str, str]] = field(default_factory=list)
     dispatched_orders: List[Dict[str, Any]] = field(default_factory=list)
     total_rebalanced_notional: Decimal = Decimal("0.00")
+    # Every compliance-approved proposal, dispatched or not. Proposals are not
+    # working orders and must never be reported as such.
+    proposed_orders: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class AlpacaBatchDispatcher:
@@ -52,13 +61,15 @@ class AlpacaBatchDispatcher:
     def __init__(
         self,
         compliance_gate: AlpacaComplianceGate,
-        broker_client: Any = None,
+        admission: Optional[Callable[[BatchOrderIntent], Any]] = None,
         pacing_delay_seconds: float = 0.10,  # 100ms delay between API calls (consumes <10% rate quota)
         clock: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
     ):
         self.compliance_gate = compliance_gate
-        self.broker_client = broker_client
+        # Canonical execution path: receives one proposal and returns an order
+        # result with ``accepted`` / ``rejection_reason``. None means no-order.
+        self.admission = admission
         self.pacing_delay = pacing_delay_seconds
         self._clock = clock
         self._sleep = sleep_fn
@@ -143,6 +154,12 @@ class AlpacaBatchDispatcher:
             receipt.rejections.append(("PORTFOLIO", f"Account restricted due to capital buffer (${total_equity:.2f})"))
             return receipt
 
+        # Fail closed: without an admission path nothing reaches a broker.
+        if self.admission is None:
+            receipt.rejections.append(
+                ("PORTFOLIO", "No canonical execution path configured — proposals not dispatched"))
+            return receipt
+
         # Compute required orders
         intents = self.compute_target_deltas(
             target_weights=target_weights,
@@ -152,7 +169,7 @@ class AlpacaBatchDispatcher:
             etb_status=etb_status,
         )
 
-        # Process each intent through compliance gate and dispatch with pacing
+        # Process each intent through the compliance gate and admit with pacing
         for intent in intents:
             ok, reason = self.compliance_gate.validate_entry(
                 symbol=intent.symbol,
@@ -171,35 +188,46 @@ class AlpacaBatchDispatcher:
                 continue
 
             receipt.orders_authorized += 1
-
-            # Dispatch order to broker if client exists
-            order_record: Dict[str, Any] = {
+            proposal: Dict[str, Any] = {
                 "symbol": intent.symbol,
                 "side": intent.side,
                 "shares": intent.shares,
                 "price": float(intent.target_price),
                 "notional": float(intent.notional_usd),
             }
+            receipt.proposed_orders.append(proposal)
 
-            if self.broker_client is not None and hasattr(self.broker_client, "place_order"):
-                try:
-                    # Broker dispatch
-                    self.broker_client.place_order(intent)
-                    self.compliance_gate.record_fill()
-                except Exception as exc:
-                    self.compliance_gate.record_cancellation()
-                    receipt.rejections.append((intent.symbol, f"Broker API Exception: {exc}"))
-                    continue
-            else:
-                # Simulated dispatch in test / dry-run mode
-                self.compliance_gate.record_fill()
+            # Canonical admission (certificate -> RiskGate -> engine -> adapter).
+            # No retry: an ambiguous outcome is resolved by the engine's
+            # reconciliation, never by resending here.
+            try:
+                result = self.admission(intent)
+            except Exception as exc:
+                receipt.orders_rejected += 1
+                receipt.rejections.append((intent.symbol, f"Admission refused: {exc}"))
+                continue
+
+            if not getattr(result, "accepted", False):
+                receipt.orders_rejected += 1
+                receipt.rejections.append((
+                    intent.symbol,
+                    f"Rejected by execution engine: "
+                    f"{getattr(result, 'rejection_reason', None) or 'no reason given'}",
+                ))
+                continue
 
             receipt.orders_dispatched += 1
             receipt.total_rebalanced_notional += intent.notional_usd
-            receipt.dispatched_orders.append(order_record)
+            receipt.dispatched_orders.append({
+                **proposal,
+                "broker_order_id": getattr(getattr(result, "broker_order_id", None), "id", None),
+            })
 
             # Pacing delay to guarantee zero 429 rate limit errors
             if self.pacing_delay > 0:
                 self._sleep(self.pacing_delay)
 
+        # shortcut: SurveillanceMetrics fills are not wired to engine fill events,
+        # so the fill-to-cancel gate fails closed after 10 submissions; wire it
+        # when execution telemetry lands.
         return receipt

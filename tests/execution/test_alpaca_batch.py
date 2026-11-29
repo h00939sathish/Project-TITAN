@@ -4,6 +4,7 @@ from decimal import Decimal
 import pytest
 
 from titan.risk.alpaca_compliance import AlpacaComplianceGate
+from titan.execution._broker_types import BrokerOrderId, OrderResult
 from titan.execution.alpaca_batch import (
     AlpacaBatchDispatcher,
     BatchOrderIntent,
@@ -17,6 +18,28 @@ class MockSleepTracker:
 
     def __call__(self, seconds: float):
         self.sleep_calls.append(seconds)
+
+
+class RecordingAdmission:
+    """Stands in for the canonical engine admission path."""
+
+    def __init__(self, accepted: bool = True, reason: str | None = None,
+                 raises: Exception | None = None):
+        self.proposals: list[BatchOrderIntent] = []
+        self.accepted = accepted
+        self.reason = reason
+        self.raises = raises
+
+    def __call__(self, proposal: BatchOrderIntent):
+        self.proposals.append(proposal)
+        if self.raises is not None:
+            raise self.raises
+        if not self.accepted:
+            return OrderResult(accepted=False, rejection_reason=self.reason)
+        return OrderResult(
+            accepted=True,
+            broker_order_id=BrokerOrderId(id=f"ord-{len(self.proposals)}"),
+        )
 
 
 def test_compute_target_deltas():
@@ -57,8 +80,10 @@ def test_compute_target_deltas():
 def test_paced_rebalance_execution():
     gate = AlpacaComplianceGate()
     sleep_tracker = MockSleepTracker()
+    admission = RecordingAdmission()
     dispatcher = AlpacaBatchDispatcher(
         compliance_gate=gate,
+        admission=admission,
         pacing_delay_seconds=0.10,
         sleep_fn=sleep_tracker,
     )
@@ -79,6 +104,7 @@ def test_paced_rebalance_execution():
     assert receipt.orders_dispatched == 2
     assert receipt.orders_rejected == 0
     assert receipt.account_tier == "FULL_LONG_SHORT"
+    assert [p.symbol for p in admission.proposals] == ["AAPL", "GOOGL"]
 
     # Verifies pacing sleep was called between orders
     assert len(sleep_tracker.sleep_calls) == 2
@@ -87,7 +113,9 @@ def test_paced_rebalance_execution():
 
 def test_rebalance_respects_etb_rejections():
     gate = AlpacaComplianceGate()
-    dispatcher = AlpacaBatchDispatcher(compliance_gate=gate, pacing_delay_seconds=0.0)
+    admission = RecordingAdmission()
+    dispatcher = AlpacaBatchDispatcher(
+        compliance_gate=gate, admission=admission, pacing_delay_seconds=0.0)
 
     equity = Decimal("50000.00")
     # Target shorting an HTB stock (GME) and an ETB stock (AAPL)
@@ -109,11 +137,14 @@ def test_rebalance_respects_etb_rejections():
     assert receipt.orders_rejected == 1
     assert receipt.rejections[0][0] == "GME"
     assert "Hard-To-Borrow" in receipt.rejections[0][1]
+    # The HTB proposal never reached admission.
+    assert [p.symbol for p in admission.proposals] == ["AAPL"]
 
 
 def test_rebalance_aborts_when_capital_restricted():
     gate = AlpacaComplianceGate()
-    dispatcher = AlpacaBatchDispatcher(compliance_gate=gate)
+    admission = RecordingAdmission()
+    dispatcher = AlpacaBatchDispatcher(compliance_gate=gate, admission=admission)
 
     # Equity below $26,250 threshold
     low_equity = Decimal("25000.00")
@@ -130,3 +161,74 @@ def test_rebalance_aborts_when_capital_restricted():
     assert receipt.account_tier == "RESTRICTED"
     assert receipt.orders_dispatched == 0
     assert receipt.rejections[0][0] == "PORTFOLIO"
+    assert admission.proposals == []
+
+
+def test_no_admission_path_is_no_order():
+    """Without the canonical engine there is no order path: fail closed."""
+    gate = AlpacaComplianceGate()
+    dispatcher = AlpacaBatchDispatcher(compliance_gate=gate, pacing_delay_seconds=0.0)
+
+    receipt = dispatcher.execute_rebalance(
+        target_weights={"AAPL": 0.20},
+        current_prices={"AAPL": 100.0},
+        total_equity=Decimal("50000.00"),
+        current_positions={},
+    )
+
+    assert receipt.orders_authorized == 0
+    assert receipt.orders_dispatched == 0
+    assert receipt.proposed_orders == []
+    assert receipt.rejections[0][0] == "PORTFOLIO"
+    assert "No canonical execution path" in receipt.rejections[0][1]
+
+
+def test_engine_rejection_is_recorded_as_rejection():
+    """An engine refusal is a rejection, never a dispatched order."""
+    gate = AlpacaComplianceGate()
+    sleep_tracker = MockSleepTracker()
+    admission = RecordingAdmission(
+        accepted=False, reason="Certificate scope violation: instrument mismatch")
+    dispatcher = AlpacaBatchDispatcher(
+        compliance_gate=gate,
+        admission=admission,
+        pacing_delay_seconds=0.10,
+        sleep_fn=sleep_tracker,
+    )
+
+    receipt = dispatcher.execute_rebalance(
+        target_weights={"AAPL": 0.20},
+        current_prices={"AAPL": 100.0},
+        total_equity=Decimal("50000.00"),
+        current_positions={},
+    )
+
+    assert receipt.orders_authorized == 1
+    assert receipt.orders_dispatched == 0
+    assert receipt.orders_rejected == 1
+    assert receipt.dispatched_orders == []
+    assert "Certificate scope violation" in receipt.rejections[0][1]
+    # A proposal is not a working order, and no pacing delay is spent on it.
+    assert len(receipt.proposed_orders) == 1
+    assert sleep_tracker.sleep_calls == []
+
+
+def test_admission_refusal_is_recorded_without_retry():
+    """A refused admission (e.g. missing certificate) is tried exactly once."""
+    gate = AlpacaComplianceGate()
+    admission = RecordingAdmission(
+        raises=ValueError("Missing execution certificate (certificate_ref is None)"))
+    dispatcher = AlpacaBatchDispatcher(
+        compliance_gate=gate, admission=admission, pacing_delay_seconds=0.0)
+
+    receipt = dispatcher.execute_rebalance(
+        target_weights={"AAPL": 0.20},
+        current_prices={"AAPL": 100.0},
+        total_equity=Decimal("50000.00"),
+        current_positions={},
+    )
+
+    assert receipt.orders_dispatched == 0
+    assert receipt.orders_rejected == 1
+    assert "Admission refused" in receipt.rejections[0][1]
+    assert len(admission.proposals) == 1
