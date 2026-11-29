@@ -22,8 +22,8 @@ venv/
 
 # Node
 node_modules/
-package-lock.json
-package.json
+/package-lock.json
+/package.json
 
 # OpenCode
 .opencode/
@@ -40,7 +40,10 @@ session_config.json
 .agents/
 
 # Dashboard
-dashboard/
+dashboard/dist/
+dashboard/node_modules/
+dashboard/stitch_output/
+dashboard/__pycache__/
 .dashboard_err.log
 .dashboard_out.log
 

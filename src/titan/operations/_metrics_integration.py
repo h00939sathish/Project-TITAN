@@ -65,3 +65,10 @@ scheduler_cycle_skips = _REGISTRY.counter("scheduler.cycle_skips")
 scheduler_cycle_duplicates = _REGISTRY.counter("scheduler.cycle_duplicates")
 scheduler_cycle_executions = _REGISTRY.counter("scheduler.cycle_executions")
 
+# Dashboard telemetry & authority metrics (ADR-041)
+dashboard_requests_total = _REGISTRY.counter("dashboard.requests_total")
+dashboard_telemetry_errors = _REGISTRY.counter("dashboard.telemetry_errors")
+dashboard_blocked_control_attempts = _REGISTRY.counter(
+    "dashboard.blocked_control_attempts"
+)
+
