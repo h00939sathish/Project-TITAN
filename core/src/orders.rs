@@ -9,7 +9,6 @@ use crate::event_store;
 use crate::messages::EventEnvelope;
 
 /// Valid order states per EXECUTION_SPEC.md.
-#[allow(clippy::clone_on_copy)]
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum OrderState {

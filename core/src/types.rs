@@ -6,7 +6,6 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 /// Order side.
-#[allow(clippy::clone_on_copy)]
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Side {
@@ -166,7 +165,6 @@ impl fmt::Display for InstrumentId {
 }
 
 /// Asset class of an instrument.
-#[allow(clippy::clone_on_copy)]
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum ContractType {
