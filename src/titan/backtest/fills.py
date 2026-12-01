@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
 from titan.backtest.fx_costs import FxCostModel
 
 
@@ -35,11 +36,60 @@ class BarConservativeFillModel:
         side: str,
         quantity: int | Decimal,
         *,
-        cost_model: FxCostModel | None = None,
+        cost_model: FxCostModel | AlpacaEquityCostModel | None = None,
     ) -> FillResult:
         side_norm = side.lower()
         if side_norm not in ("buy", "sell"):
             raise ValueError(f"Invalid trade side: '{side}'")
+
+        if isinstance(cost_model, AlpacaEquityCostModel):
+            qty_dec = Decimal(str(quantity))
+            has_quote = (
+                ("ask" in bar and bar["ask"] is not None)
+                and ("bid" in bar and bar["bid"] is not None)
+            )
+            if has_quote:
+                base_price = Decimal(str(bar["ask"] if side_norm == "buy" else bar["bid"]))
+                half_spread = Decimal("0")
+                fidelity = "quote"
+            elif "open" in bar and bar["open"] is not None:
+                base_price = Decimal(str(bar["open"]))
+                half_spread = base_price * cost_model.half_spread_bps / Decimal("10000")
+                fidelity = "lower"
+            elif "close" in bar and bar["close"] is not None:
+                base_price = Decimal(str(bar["close"]))
+                half_spread = base_price * cost_model.half_spread_bps / Decimal("10000")
+                fidelity = "lower"
+            else:
+                raise ValueError("Missing price data ('ask'/'bid' or 'open'/'close') for Alpaca fill")
+
+            slippage = base_price * cost_model.slippage_bps / Decimal("10000")
+            if side_norm == "buy":
+                fill_price = base_price + half_spread + slippage
+            else:
+                fill_price = base_price - half_spread - slippage
+            fill_cost = fill_price * qty_dec
+            breakdown = cost_model.calculate_cost(
+                side=side_norm,
+                shares=qty_dec,
+                price=fill_price,
+            )
+            regulatory_and_comm = (
+                breakdown.commission_usd
+                + breakdown.sec_fee_usd
+                + breakdown.finra_taf_usd
+                + breakdown.cat_fee_usd
+            )
+            return FillResult(
+                fill_price=fill_price,
+                fill_quantity=int(qty_dec) if qty_dec == int(qty_dec) else qty_dec,
+                fill_cost=fill_cost,
+                slippage=slippage,
+                commission=regulatory_and_comm,
+                spread_cost=half_spread * qty_dec,
+                slippage_cost=slippage * qty_dec,
+                fidelity=fidelity,
+            )
 
         if cost_model is not None:
             qty_dec = Decimal(str(quantity))

@@ -74,6 +74,27 @@ class CryptoCostModel:
             label="binance_usdt_vip1_2026-08-14",
         )
 
+    @staticmethod
+    def alpaca_crypto_tier1() -> "CryptoCostModel":
+        """Alpaca Crypto LLC Tier 1 ($0-$100k 30d volume: 15 bps maker, 25 bps taker)."""
+        return CryptoCostModel(
+            venue_id="alpaca-crypto",
+            spot_maker=Decimal("0.0015"),
+            spot_taker=Decimal("0.0025"),
+            perp_maker=Decimal("0.0015"),
+            perp_taker=Decimal("0.0025"),
+            assumed_spread_bps=Decimal("2.0"),
+            slippage_bps=Decimal("1.0"),
+            latency_ms=250,
+            min_notional=Decimal("1"),
+            qty_precision=8,
+            price_precision=2,
+            adverse_spot_taker=Decimal("0.0035"),
+            adverse_perp_taker=Decimal("0.0035"),
+            adverse_spread_bps=Decimal("5.0"),
+            label="alpaca_crypto_tier1_2026",
+        )
+
     def round_qty(self, qty: Decimal) -> Decimal:
         q = qty.quantize(Decimal("1").scaleb(-self.qty_precision))
         return q

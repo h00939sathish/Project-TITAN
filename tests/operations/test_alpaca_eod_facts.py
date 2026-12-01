@@ -130,9 +130,9 @@ def test_sell_short_and_buy_to_cover_friction_attribution() -> None:
     short_fill, cover_fill = packet.fills
     assert short_fill.side == "sell_short"
     assert cover_fill.side == "buy_to_cover"
-    # sell_short incurs SEC + FINRA TAF fees on top of spread/slippage; buy_to_cover does not.
+    # sell_short incurs SEC + FINRA TAF fees on top of spread/slippage + CAT; buy_to_cover incurs spread/slippage + CAT.
     assert short_fill.modeled_friction_usd > cover_fill.modeled_friction_usd
-    assert cover_fill.modeled_friction_usd == 3.0
+    assert cover_fill.modeled_friction_usd == 3.0003
 
 
 def test_missing_or_none_last_equity_defaults_day_pnl_to_zero() -> None:

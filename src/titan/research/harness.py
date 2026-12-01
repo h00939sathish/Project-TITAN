@@ -4,6 +4,7 @@ import re
 import statistics
 from typing import Any, Callable
 
+from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
 from titan.backtest.corporate_actions import common_adjustments
 from titan.backtest.fills import BarConservativeFillModel
 from titan.backtest.fx_costs import FxCostModel
@@ -72,7 +73,7 @@ class StrategyRunner:
         min_quantity: int = 1,
         slippage_bps: float = 0.5,
         commission_bps: float = 1.0,
-        cost_model: FxCostModel | None = None,
+        cost_model: FxCostModel | AlpacaEquityCostModel | None = None,
     ):
         self.signal_fn = signal_fn
         self.notional_allocation_pct = notional_allocation_pct
@@ -132,7 +133,6 @@ class StrategyRunner:
                 proceeds = float(fill.fill_cost) - float(fill.commission)
                 pnl = proceeds - position_cost
                 cash += proceeds
-                trades[-1]["pnl"] = pnl
                 trades[-1]["exit_timestamp"] = bar.get("timestamp", "")
                 trades.append({
                     "pnl": pnl,
@@ -278,7 +278,8 @@ def run_backtest_result(
     min_quantity: int = 1,
     slippage_bps: float = 0.5,
     commission_bps: float = 1.0,
-    cost_model: FxCostModel | None = None,
+    cost_model: FxCostModel | AlpacaEquityCostModel | None = None,
+    periods_per_year: float = 252.0,
 ) -> BacktestResult:
     """Run a parameterized strategy + compute BacktestResult."""
     runner = StrategyRunner(
@@ -292,7 +293,7 @@ def run_backtest_result(
     )
     eq, trades = runner.run(bars)
     exposure_curve = _exposure_curve(eq, trades, bars)
-    res = BacktestResult.compute(eq, trades, exposure_curve)
+    res = BacktestResult.compute(eq, trades, exposure_curve, periods_per_year=periods_per_year)
     if cost_model is not None:
         res.cost_model_digest = cost_model.digest()
         total_spread = sum(t.get("spread_cost", 0.0) for t in trades)
@@ -300,10 +301,12 @@ def run_backtest_result(
         total_commission = sum(t.get("commission", 0.0) for t in trades)
         gross_pnl = sum(t.get("pnl", 0.0) for t in trades) + total_commission
         net_pnl = sum(t.get("pnl", 0.0) for t in trades)
-        fidelity = trades[0]["fidelity"] if trades else ("quote" if cost_model.fill_mode == "QUOTE_NEXT_EVENT" else "lower")
+        default_mode = getattr(cost_model, "fill_mode", "BAR_NEXT_OPEN")
+        fidelity = trades[0]["fidelity"] if trades else ("quote" if default_mode == "QUOTE_NEXT_EVENT" else "lower")
+        fill_model_label = getattr(cost_model, "fill_mode", "QUOTE_NEXT_EVENT" if fidelity == "quote" else "BAR_NEXT_OPEN")
         res.evidence_artifact = {
             "cost_model_digest": cost_model.digest(),
-            "fill_model": cost_model.fill_mode,
+            "fill_model": fill_model_label,
             "fidelity": fidelity,
             "total_trades": len(trades),
             "total_commission": round(total_commission, 4),
@@ -394,7 +397,8 @@ def walk_forward(
     min_quantity: int = 1,
     slippage_bps: float = 0.5,
     commission_bps: float = 1.0,
-    cost_model: FxCostModel | None = None,
+    cost_model: FxCostModel | AlpacaEquityCostModel | None = None,
+    periods_per_year: float = 252.0,
 ) -> list[BacktestResult]:
     results = []
     for start in range(0, len(bars) - train_size - step + 1, step):
@@ -409,6 +413,7 @@ def walk_forward(
             slippage_bps=slippage_bps,
             commission_bps=commission_bps,
             cost_model=cost_model,
+            periods_per_year=periods_per_year,
         )
         results.append(r)
     return results

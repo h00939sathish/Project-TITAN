@@ -298,3 +298,38 @@ def test_event_screen_009_execution_import_ban():
         "InteractiveBrokers",
     ):
         assert banned not in content, f"Banned import '{banned}' found in screen engine"
+
+
+def test_simulate_pit_pead_portfolio_charges_two_sided_turnover_and_alpaca_model(synthetic_universe, synthetic_events):
+    from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
+
+    scores = calculate_pit_pead_scores(synthetic_universe.prices, synthetic_events, holding_days=42)
+    sched = FactorCostModel.baseline_alpaca_us_equity()
+    res_sched = simulate_pit_pead_portfolio(
+        synthetic_universe,
+        scores,
+        hypothesis_id="EQ-009-TWOSIDED",
+        partition="IS",
+        top_k=3,
+        bottom_k=3,
+        holding_days=42,
+        cost_model=sched,
+    )
+    # With two-sided traded notional, spread_usd (1.0 bps) is ~2x slippage_usd (0.5 bps),
+    # and on a rebalance with turnover > 0, spread cost reflects sum(|delta_w|), not half of it.
+    assert res_sched.costs["spread_usd"] == pytest.approx(2.0 * res_sched.costs["slippage_usd"], rel=1e-6)
+
+    alpaca = AlpacaEquityCostModel.standard_retail()
+    res_alpaca = simulate_pit_pead_portfolio(
+        synthetic_universe,
+        scores,
+        hypothesis_id="EQ-009-ALPACA-DIRECT",
+        partition="IS",
+        top_k=3,
+        bottom_k=3,
+        holding_days=42,
+        cost_model=alpaca,
+    )
+    assert res_alpaca.costs["commission_usd"] == 0.0
+    assert res_alpaca.costs["borrow_usd"] == 0.0
+    assert res_alpaca.costs["total_friction_usd"] > 0.0

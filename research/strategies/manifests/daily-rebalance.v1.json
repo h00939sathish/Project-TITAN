@@ -17,7 +17,7 @@
     },
     {
       "path": "src/titan/research/equities_event_screen_009.py",
-      "sha256": "ef24dc154d518d7158f38de1cbdb155230252293f2cbce1f2a24513a4009ca9b"
+      "sha256": "feee52367de477928900699bdb5cf52ddb9d28a5b59bfbc12f0a045ef5eaa568"
     },
     {
       "path": "src/titan/research/factors.py",
@@ -32,5 +32,5 @@
       "sha256": "8c43a33a8d901f389b11a67ba9b69167d8442dc8305dac116e247485ece6a570"
     }
   ],
-  "package_digest": "768edcdb59d0b22c04cb6fd26e31f04167d971c0ed88a9d8945057817ded2517"
+  "package_digest": "cf383179a1ddde108ebec0648c014410117f145454f483a31ff91f26f1005d79"
 }

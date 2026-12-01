@@ -809,7 +809,13 @@ class PaperTradingEngine:
                     side = payload.get("side", "buy")
                     qty = int(payload.get("quantity", 0))
                     price = Money(str(payload.get("price", "0")), self.config.currency)
-                    self.portfolio.apply_fill(instr, side, qty, price)
+                    raw_fees = payload.get("fees")
+                    fees_arg = (
+                        Money(str(raw_fees), self.config.currency)
+                        if raw_fees not in (None, "", "0")
+                        else None
+                    )
+                    self.portfolio.apply_fill(instr, side, qty, price, fees=fees_arg)
                 except Exception:
                     continue
 
@@ -885,6 +891,10 @@ class PaperTradingEngine:
                 "realized_pnl": {
                     "amount": self.portfolio.realized_pnl.amount,
                     "currency": self.portfolio.realized_pnl.currency,
+                },
+                "total_fees": {
+                    "amount": self.portfolio.total_fees.amount,
+                    "currency": self.portfolio.total_fees.currency,
                 },
                 "positions": {
                     instr: {
@@ -1194,16 +1204,11 @@ class PaperTradingEngine:
                 or Decimal(self.config.spread_bps) > 0)
 
     def _fill_fee(self, quantity: int, price: str) -> Money:
-        """Transaction cost for one fill, in the ledger currency.
+        """Transaction cost for one fill, in the ledger currency (ADR-044).
 
-        NOTE (audit, unresolved): PortfolioEngine.apply_fill in core/src/portfolio.rs
-        has signature (instrument_id, side, quantity, price) and exposes no way to
-        debit cash for a fee, and the Rust extension cannot be rebuilt in this
-        environment (no cargo/rustc), so the fee is computed and REPORTED here but is
-        NOT yet booked against portfolio cash. Until apply_fill takes a fees
-        argument, `cost_model_configured == True` means the emitted fills carry the
-        correct fee but portfolio cash is still gross. Do not treat PnL as net
-        until that Rust change lands.
+        Computed from ``commission_bps + spread_bps`` and passed directly into
+        ``PortfolioEngine.apply_fill(..., fees=...)`` so portfolio cash and
+        realized PnL reflect net execution proceeds.
         """
         notional = Decimal(str(quantity)) * Decimal(str(price))
         bps = Decimal(self.config.commission_bps) + Decimal(self.config.spread_bps)
@@ -1279,12 +1284,14 @@ class PaperTradingEngine:
         old_side = str(old_pos.side) if old_pos else "None"
         old_qty = old_pos.quantity if old_pos else 0
         ref_price_raw = self._last_prices.get(instrument_id)
+        fill_fee = self._fill_fee(delta, price)
 
         self.portfolio.apply_fill(
             instrument_id=instrument_id,
             side=side.lower(),
             quantity=delta,
             price=Money(price, self.config.currency),
+            fees=fill_fee,
         )
         self._last_prices[instrument_id] = price
         try:
@@ -1319,6 +1326,7 @@ class PaperTradingEngine:
                 "side": side,
                 "quantity": delta,
                 "price": price,
+                "fees": fill_fee.amount,
             }),
         ))
         # One event type per fill outcome (Order.spec.md:28): a delta that
@@ -1335,6 +1343,7 @@ class PaperTradingEngine:
                 "side": side,
                 "filled_quantity": delta,
                 "fill_price": price,
+                "fees": fill_fee.amount,
             }),
         ))
 
@@ -1364,7 +1373,7 @@ class PaperTradingEngine:
             side=side.upper(),
             quantity=str(delta),
             price=price,
-            fees=self._fill_fee(delta, price),
+            fees=fill_fee,
             currency=self.config.currency,
             timestamp=datetime.now(timezone.utc).isoformat(),
         )

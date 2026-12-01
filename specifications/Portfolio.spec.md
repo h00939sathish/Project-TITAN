@@ -75,6 +75,7 @@ Position is keyed by (account, instrument, lot where applicable, currency).
 | `portfolio.unrealized_pnl` | Gauge | instrument, currency |
 | `portfolio.realized_pnl` | Gauge | instrument, currency |
 | `portfolio.cash_balance` | Gauge | currency |
+| `portfolio.total_fees` | Counter | currency |
 | `portfolio.margin_used` | Gauge | currency |
 
 ## Configuration
@@ -95,3 +96,10 @@ Position is keyed by (account, instrument, lot where applicable, currency).
 See `FAILURE_MATRIX.md`:
 - Duplicate fill → idempotent no-op
 - Fill order anomaly → quarantine, reconcile
+- Negative or mismatched-currency fee → reject fill with `ValueError` prior to mutating cash or position
+
+## Fee Deduction & Fractional Quantity Contract (ADR-044)
+
+- `PortfolioEngine.apply_fill(instrument_id, side, quantity, price, fees=None)` optionally accepts a non-negative `Money` fee in `base_currency`, debiting `cash_balance` and realized PnL while incrementing `total_fees`. Broker-sync and snapshot-restore paths pass `fees=None` to avoid double-counting already-settled cash.
+- `PortfolioEngine.apply_decimal_fill(instrument_id, side, quantity: Quantity, price, fees=None)` records fixed-point fractional quantities (e.g., Crypto) alongside `Position.exact_quantity` (`Quantity`) and `Position.quantity_str`, while preserving integer `Position.quantity` (`u64`) compatibility for whole-share equities.
+- **Rollback:** Revert `core/src/portfolio.rs`, `core/src/reconciliation.rs`, and `src/titan/execution/engine.py` and rebuild `titan._core`; persisted events missing `"fees"` default cleanly to `"0"` on replay.

@@ -14,7 +14,10 @@ from typing import Any, Dict, List, Mapping, Optional
 
 import pandas as pd
 
+from titan.backtest.crypto_costs import CryptoCostModel
 from titan.operations._metrics_integration import sleeve_telemetry_failures
+
+_ALPACA_CRYPTO_TAKER_RATE = float(CryptoCostModel.alpaca_crypto_tier1().spot_taker)
 
 
 DEFAULT_CRYPTO_CAPITAL = 25000.0
@@ -216,7 +219,7 @@ class CryptoSleeveEngine:
                     "qty": round(abs(delta_qty), 5),
                     "price": px,
                     "notional_usd": round(delta_notional, 2),
-                    "estimated_fee_usd": round(delta_notional * 0.0025, 4),
+                    "estimated_fee_usd": round(delta_notional * _ALPACA_CRYPTO_TAKER_RATE, 4),
                 })
 
         if usable_symbols == 0:

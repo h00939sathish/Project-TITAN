@@ -86,3 +86,27 @@ def test_alpaca_vs_ibkr_friction_comparison():
     # Consequently, net return and net Sharpe on Alpaca are strictly higher than IBKR
     assert alpaca_res.annualized_net_return > ibkr_res.annualized_net_return
     assert alpaca_res.annualized_net_sharpe > ibkr_res.annualized_net_sharpe
+
+
+def test_simulate_factor_portfolio_accepts_alpaca_equity_cost_model_directly():
+    univ, _ = _universe()
+    pead = calculate_exploratory_pead_proxy(univ.prices, event_freq_days=21, vol_window=40)
+    qual = calculate_quality_lowbeta_factor(univ.prices, vol_window=40, quality_lookback=60, skip=5)
+    composite = composite_alpha_scores(pead, qual)
+
+    alpaca_model = AlpacaEquityCostModel.standard_retail()
+    res = simulate_factor_portfolio(
+        univ,
+        composite,
+        hypothesis_id="PEAD_QUAL_ALPACA_DIRECT",
+        partition="OOS",
+        top_k=2,
+        bottom_k=2,
+        rebalance_freq_days=21,
+        cost_model=alpaca_model,
+    )
+    assert res.costs["total_commissions"] == 0.0
+    assert res.costs["total_borrow_cost"] == 0.0
+    assert res.costs["total_regulatory_fees"] > 0.0
+    assert res.cost_schedule is not None
+    assert res.cost_schedule.name == "alpaca_retail_etb"

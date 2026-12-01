@@ -197,17 +197,21 @@ def qualify_strategy(
         train_bars = bars[:split_idx]
         test_bars = bars[split_idx:]
 
-    # ── Phase 1: Parameter sweep on IS & Parameter Surface Construction ──
+    # ── Phase 1: Parameter sweep on IS/Validation split (holdout test_bars untouched) ──
+    val_split = int(len(train_bars) * 0.7)
+    is_bars = train_bars[:val_split] if val_split >= 10 and (len(train_bars) - val_split) >= 10 else train_bars
+    val_bars = train_bars[val_split:] if is_bars is not train_bars else train_bars
+
     sweep_results = []
     surface = ParameterSurface(strategy_id=strategy_id, timeframe="1d", instrument_id="SPY")
     for params in param_grid:
         r_is = run_backtest_result(
-            train_bars, params, factory,
+            is_bars, params, factory,
             slippage_bps=slippage_bps, commission_bps=commission_bps,
             cost_model=cost_model,
         )
-        r_oos = run_backtest_result(
-            test_bars, params, factory,
+        r_val = run_backtest_result(
+            val_bars, params, factory,
             slippage_bps=slippage_bps, commission_bps=commission_bps,
             cost_model=cost_model,
         )
@@ -216,11 +220,11 @@ def qualify_strategy(
         node = SurfaceNode(
             params=params,
             is_sharpe=r_is.sharpe_ratio,
-            oos_sharpe=r_oos.sharpe_ratio,
-            profit_factor=r_oos.profit_factor,
-            max_drawdown_pct=r_oos.max_drawdown_pct,
-            total_return_pct=r_oos.total_return_pct,
-            trades_count=r_oos.total_trades,
+            oos_sharpe=r_val.sharpe_ratio,
+            profit_factor=r_val.profit_factor,
+            max_drawdown_pct=r_val.max_drawdown_pct,
+            total_return_pct=r_val.total_return_pct,
+            trades_count=r_val.total_trades,
         )
         surface.add_node(node)
 

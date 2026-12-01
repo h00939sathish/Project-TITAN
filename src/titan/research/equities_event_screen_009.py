@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
 
@@ -20,6 +21,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
+from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
 from titan.backtest.factor_simulator import (
     FactorCostModel,
     FactorSimulationResult,
@@ -202,18 +204,20 @@ def simulate_pit_pead_portfolio(
     gross_exposure: float = 1.0,
     deadband_retention_quantile_long: float = 0.40,
     deadband_retention_quantile_short: float = 0.60,
-    cost_model: Optional[FactorCostModel] = None,
+    cost_model: Optional[FactorCostModel | AlpacaEquityCostModel] = None,
 ) -> FactorSimulationResult:
-    """Simulates market-neutral PEAD portfolio with deadband turnover reduction and full IBKR Pro costs."""
+    """Simulates market-neutral PEAD portfolio with deadband turnover reduction and canonical costs."""
     prices = universe.prices
     returns = universe.returns
     n_bars, n_assets = prices.shape
 
+    alpaca_model = cost_model if isinstance(cost_model, AlpacaEquityCostModel) else None
     if cost_model is None:
         cost_model = FactorCostModel.baseline_ibkr_pro_fixed()
 
     weights = np.zeros((n_bars, n_assets), dtype=float)
     scores_mat = surprise_scores.values
+    prices_mat = prices.values
     returns_mat = returns.values
 
     current_weights = np.zeros(n_assets, dtype=float)
@@ -300,7 +304,9 @@ def simulate_pit_pead_portfolio(
 
     # Apply Cost Model
     portfolio_equity = 100000.0
-    sched = cost_model.schedule if hasattr(cost_model, "schedule") else cost_model
+    sched = alpaca_model.to_venue_cost_schedule() if alpaca_model is not None else (
+        cost_model.schedule if hasattr(cost_model, "schedule") else cost_model
+    )
     daily_commissions = np.zeros(n_bars, dtype=float)
     daily_spread = np.zeros(n_bars, dtype=float)
     daily_slippage = np.zeros(n_bars, dtype=float)
@@ -309,10 +315,37 @@ def simulate_pit_pead_portfolio(
     net_returns = np.zeros(n_bars, dtype=float)
 
     for t in range(1, n_bars):
-        trade_volume_pct = turnover[t]
-        trade_notional = trade_volume_pct * portfolio_equity
+        delta_w_vec = weights[t] - weights[t - 1]
+        two_sided_turnover = float(np.sum(np.abs(delta_w_vec)))
+        trade_notional = two_sided_turnover * portfolio_equity
 
-        if trade_notional > 0:
+        if alpaca_model is not None:
+            comm_dec = Decimal("0")
+            spread_dec = Decimal("0")
+            slip_dec = Decimal("0")
+            reg_dec = Decimal("0")
+            for idx in np.where(delta_w_vec != 0.0)[0]:
+                px = float(prices_mat[t, idx])
+                if not np.isfinite(px) or px <= 0.0:
+                    continue
+                notional_i = abs(float(delta_w_vec[idx])) * portfolio_equity
+                shares_i = Decimal(str(notional_i)) / Decimal(str(px))
+                side_i = "buy" if delta_w_vec[idx] > 0 else "sell"
+                bd = alpaca_model.calculate_cost(
+                    side=side_i,
+                    shares=shares_i,
+                    price=Decimal(str(px)),
+                    is_etb=True,
+                )
+                comm_dec += bd.commission_usd
+                spread_dec += bd.spread_usd
+                slip_dec += bd.slippage_usd
+                reg_dec += bd.sec_fee_usd + bd.finra_taf_usd + bd.cat_fee_usd
+            comm = float(comm_dec)
+            spread_cost = float(spread_dec)
+            slip_cost = float(slip_dec)
+            reg_cost = float(reg_dec)
+        elif trade_notional > 0:
             est_shares = trade_notional / sched.assumed_avg_share_price
             comm = max(sched.min_commission_usd, est_shares * sched.commission_per_share_usd)
             spread_cost = trade_notional * (sched.spread_bps / 10000.0)
@@ -334,8 +367,9 @@ def simulate_pit_pead_portfolio(
         daily_regulatory[t] = reg_cost
 
         total_day_friction = comm + spread_cost + slip_cost + borrow_cost + reg_cost
-        day_friction_pct = total_day_friction / portfolio_equity
+        day_friction_pct = total_day_friction / max(portfolio_equity, 1.0)
         net_returns[t] = gross_returns[t] - day_friction_pct
+        portfolio_equity = max(portfolio_equity * (1.0 + net_returns[t]), 1.0)
 
     trading_days = n_bars - 1
     ann_factor = 252.0
@@ -356,6 +390,7 @@ def simulate_pit_pead_portfolio(
         "spread_usd": float(np.sum(daily_spread)),
         "slippage_usd": float(np.sum(daily_slippage)),
         "borrow_usd": float(np.sum(daily_borrow)),
+        "regulatory_usd": float(np.sum(daily_regulatory)),
         "total_friction_usd": float(np.sum(daily_commissions + daily_spread + daily_slippage + daily_borrow + daily_regulatory)),
         "friction_drag_ratio": float(np.sum(daily_commissions + daily_spread + daily_slippage + daily_borrow + daily_regulatory) / max(np.sum(gross_returns[1:]) * portfolio_equity, 1.0)),
     }

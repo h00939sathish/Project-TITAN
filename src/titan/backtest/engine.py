@@ -132,6 +132,7 @@ class ReplayEngine:
             client_order_prefix=client_order_prefix,
             risk_config=risk_config,
             state_path="",
+            commission_bps=str(commission_bps),
         )
 
     def _price_str(self, price) -> str:
@@ -418,6 +419,8 @@ class ReplayEngine:
         cash = engine.portfolio.get_cash_balance()
         result.final_cash = str(cash.amount)
         result.total_pnl = str(float(cash.amount) - float(self._config.starting_capital))
+        if Decimal(str(engine.portfolio.total_fees.amount)) > Decimal("0"):
+            result.total_commission = str(engine.portfolio.total_fees.amount)
 
         # Same running-peak convention as backtest/results.py so the two
         # drawdown figures in the repo mean the same thing.

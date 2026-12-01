@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
-use crate::types::Money;
+use crate::types::{Money, Quantity};
 
 // ─── PositionSide ────────────────────────────────────────────────────────────────
 
@@ -42,6 +42,23 @@ pub struct Position {
     pub quantity: u64,
     #[pyo3(get)]
     pub cost_basis: Money,
+    #[serde(default)]
+    pub(crate) exact_quantity_dec: Decimal,
+}
+
+#[pymethods]
+impl Position {
+    #[getter]
+    pub fn exact_quantity(&self) -> Quantity {
+        Quantity {
+            value: self.exact_quantity_dec,
+        }
+    }
+
+    #[getter]
+    pub fn quantity_str(&self) -> String {
+        self.exact_quantity_dec.to_string()
+    }
 }
 
 // ─── PortfolioSnapshot ────────────────────────────────────────────────────────────
@@ -72,6 +89,8 @@ pub struct PortfolioEngine {
     pub base_currency: String,
     #[pyo3(get)]
     pub realized_pnl: Money,
+    #[pyo3(get)]
+    pub total_fees: Money,
     peak_total_value: Decimal,
     daily_realized_loss: Decimal,
     loss_date: String,
@@ -88,6 +107,7 @@ impl PortfolioEngine {
             cash_balance: initial_cash.clone(),
             base_currency: base_currency.to_string(),
             realized_pnl: Money::new("0", base_currency),
+            total_fees: Money::new("0", base_currency),
             peak_total_value: initial_amount,
             daily_realized_loss: Decimal::ZERO,
             loss_date: String::new(),
@@ -95,17 +115,33 @@ impl PortfolioEngine {
         }
     }
 
-    /// Apply a fill to the portfolio, updating position and cash.
+    /// Apply an integer fill to the portfolio, updating position, cash, and optional fees.
     ///
     /// `side` must be "buy" or "sell" (case-insensitive).
-    /// `quantity` is the number of contracts/shares.
-    /// `price` is the fill price per unit.
+    #[pyo3(signature = (instrument_id, side, quantity, price, fees=None))]
     pub fn apply_fill(
         &mut self,
         instrument_id: &str,
         side: &str,
         quantity: u64,
         price: &Money,
+        fees: Option<&Money>,
+    ) -> PyResult<()> {
+        let qty = Quantity {
+            value: Decimal::from(quantity),
+        };
+        self.apply_decimal_fill(instrument_id, side, &qty, price, fees)
+    }
+
+    /// Apply a fixed-decimal fill (supporting fractional Crypto or equity shares) with optional fees.
+    #[pyo3(signature = (instrument_id, side, quantity, price, fees=None))]
+    pub fn apply_decimal_fill(
+        &mut self,
+        instrument_id: &str,
+        side: &str,
+        quantity: &Quantity,
+        price: &Money,
+        fees: Option<&Money>,
     ) -> PyResult<()> {
         let side_lower = side.to_lowercase();
         let is_buy = side_lower == "buy";
@@ -115,13 +151,31 @@ impl PortfolioEngine {
             ));
         }
 
-        if quantity == 0 {
+        let qty = quantity.value;
+        if qty <= Decimal::ZERO {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "quantity must be non-zero",
+                "quantity must be positive",
             ));
         }
 
-        let qty = Decimal::from(quantity);
+        let fee_amount = match fees {
+            Some(f) => {
+                if f.currency != self.base_currency {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                        "fee currency '{}' does not match base currency '{}'",
+                        f.currency, self.base_currency
+                    )));
+                }
+                if f.amount < Decimal::ZERO {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                        "fees cannot be negative",
+                    ));
+                }
+                f.amount
+            }
+            None => Decimal::ZERO,
+        };
+
         let notional = match price.amount.checked_mul(qty) {
             Some(n) => n,
             None => {
@@ -131,103 +185,77 @@ impl PortfolioEngine {
             }
         };
 
-        // Update cash: buys decrease, sells increase
-        let new_cash = if is_buy {
+        // Update cash: buys decrease, sells increase; fees always decrease cash
+        let cash_after_trade = if is_buy {
             self.cash_balance.amount.checked_sub(notional)
         } else {
             self.cash_balance.amount.checked_add(notional)
         };
-        let new_cash = match new_cash {
-            Some(v) => v,
-            None => return Err(PyErr::new::<pyo3::exceptions::PyOverflowError, _>(
-                "cash balance overflow",
-            )),
-        };
+        let new_cash = cash_after_trade
+            .and_then(|v| v.checked_sub(fee_amount))
+            .ok_or_else(|| {
+                PyErr::new::<pyo3::exceptions::PyOverflowError, _>("cash balance overflow")
+            })?;
         self.cash_balance.amount = new_cash;
 
-        let position = self.positions.get_mut(instrument_id);
-
-        if let Some(pos) = position {
-            // Existing position — apply lifecycle logic
+        let mut realized_delta = Decimal::ZERO;
+        if let Some(pos) = self.positions.get_mut(instrument_id) {
+            let old_qty = pos.exact_quantity_dec;
             match (pos.side, is_buy) {
-                (PositionSide::Long, true) => {
-                    // Adding to long: weighted average cost basis
-                    let old_total = match pos.cost_basis.amount.checked_mul(Decimal::from(pos.quantity)) {
-                        Some(v) => v,
-                        None => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyOverflowError, _>(
+                (PositionSide::Long, true) | (PositionSide::Short, false) => {
+                    let old_total = pos
+                        .cost_basis
+                        .amount
+                        .checked_mul(old_qty)
+                        .ok_or_else(|| {
+                            PyErr::new::<pyo3::exceptions::PyOverflowError, _>(
                                 "cost basis overflow",
-                            ));
-                        }
-                    };
-                    let new_total = old_total + notional;
-                    let new_qty = pos.quantity + quantity;
-                    let new_cost = new_total / Decimal::from(new_qty);
-                    pos.quantity = new_qty;
-                    pos.cost_basis.amount = new_cost;
+                            )
+                        })?;
+                    let new_qty = old_qty + qty;
+                    pos.exact_quantity_dec = new_qty;
+                    pos.quantity = new_qty.floor().to_u64().unwrap_or(0);
+                    pos.cost_basis.amount = (old_total + notional) / new_qty;
                 }
-                (PositionSide::Long, false) => {
-                    // Selling from long
-                    let pnl_per_unit = price.amount - pos.cost_basis.amount;
-                    let pnl_qty = Decimal::from(quantity.min(pos.quantity));
-                    let pnl = pnl_per_unit * pnl_qty;
-                    if quantity < pos.quantity {
-                        pos.quantity -= quantity;
-                    } else if quantity == pos.quantity {
+                (PositionSide::Long, false) | (PositionSide::Short, true) => {
+                    let pnl_per_unit = if matches!(pos.side, PositionSide::Long) {
+                        price.amount - pos.cost_basis.amount
+                    } else {
+                        pos.cost_basis.amount - price.amount
+                    };
+                    let closed_qty = qty.min(old_qty);
+                    realized_delta = pnl_per_unit * closed_qty;
+                    if qty < old_qty {
+                        pos.exact_quantity_dec = old_qty - qty;
+                        pos.quantity = pos.exact_quantity_dec.floor().to_u64().unwrap_or(0);
+                    } else if qty == old_qty {
                         pos.side = PositionSide::Flat;
+                        pos.exact_quantity_dec = Decimal::ZERO;
                         pos.quantity = 0;
                         pos.cost_basis.amount = Decimal::ZERO;
                     } else {
-                        let excess = quantity - pos.quantity;
-                        pos.side = PositionSide::Short;
-                        pos.quantity = excess;
+                        pos.side = if is_buy {
+                            PositionSide::Long
+                        } else {
+                            PositionSide::Short
+                        };
+                        pos.exact_quantity_dec = qty - old_qty;
+                        pos.quantity = pos.exact_quantity_dec.floor().to_u64().unwrap_or(0);
                         pos.cost_basis.amount = price.amount;
                     }
-                    self.add_pnl(pnl);
-                }
-                (PositionSide::Short, false) => {
-                    // Adding to short: weighted average cost basis
-                    let old_total = match pos.cost_basis.amount.checked_mul(Decimal::from(pos.quantity)) {
-                        Some(v) => v,
-                        None => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyOverflowError, _>(
-                                "cost basis overflow",
-                            ));
-                        }
-                    };
-                    let new_total = old_total + notional;
-                    let new_qty = pos.quantity + quantity;
-                    let new_cost = new_total / Decimal::from(new_qty);
-                    pos.quantity = new_qty;
-                    pos.cost_basis.amount = new_cost;
-                }
-                (PositionSide::Short, true) => {
-                    // Buying to cover short
-                    let pnl_per_unit = pos.cost_basis.amount - price.amount;
-                    let pnl_qty = Decimal::from(quantity.min(pos.quantity));
-                    let pnl = pnl_per_unit * pnl_qty;
-                    if quantity < pos.quantity {
-                        pos.quantity -= quantity;
-                    } else if quantity == pos.quantity {
-                        pos.side = PositionSide::Flat;
-                        pos.quantity = 0;
-                        pos.cost_basis.amount = Decimal::ZERO;
-                    } else {
-                        let excess = quantity - pos.quantity;
-                        pos.side = PositionSide::Long;
-                        pos.quantity = excess;
-                        pos.cost_basis.amount = price.amount;
-                    }
-                    self.add_pnl(pnl);
                 }
                 (PositionSide::Flat, _) => {
-                    pos.side = if is_buy { PositionSide::Long } else { PositionSide::Short };
-                    pos.quantity = quantity;
+                    pos.side = if is_buy {
+                        PositionSide::Long
+                    } else {
+                        PositionSide::Short
+                    };
+                    pos.exact_quantity_dec = qty;
+                    pos.quantity = qty.floor().to_u64().unwrap_or(0);
                     pos.cost_basis.amount = price.amount;
                 }
             }
         } else {
-            // No existing position — create a new one
             let side_enum = if is_buy {
                 PositionSide::Long
             } else {
@@ -236,10 +264,22 @@ impl PortfolioEngine {
             let pos = Position {
                 instrument_id: instrument_id.to_string(),
                 side: side_enum,
-                quantity,
-                cost_basis: Money { amount: price.amount, currency: self.base_currency.clone() },
+                quantity: qty.floor().to_u64().unwrap_or(0),
+                cost_basis: Money {
+                    amount: price.amount,
+                    currency: self.base_currency.clone(),
+                },
+                exact_quantity_dec: qty,
             };
             self.positions.insert(instrument_id.to_string(), pos);
+        }
+
+        if realized_delta != Decimal::ZERO {
+            self.add_pnl(realized_delta);
+        }
+        if fee_amount > Decimal::ZERO {
+            self.total_fees.amount += fee_amount;
+            self.add_pnl(-fee_amount);
         }
 
         Ok(())
@@ -280,7 +320,7 @@ impl PortfolioEngine {
             PositionSide::Short => pos.cost_basis.amount - current_price.amount,
             PositionSide::Flat => Decimal::ZERO,
         };
-        let total_pnl = pnl_per_unit * Decimal::from(pos.quantity);
+        let total_pnl = pnl_per_unit * pos.exact_quantity_dec;
         Ok(Money { amount: total_pnl, currency: self.base_currency.clone() })
     }
 
@@ -292,7 +332,7 @@ impl PortfolioEngine {
                 .get(&pos.instrument_id)
                 .and_then(|p| Decimal::from_str(p).ok())
                 .unwrap_or(pos.cost_basis.amount);
-            total += price * Decimal::from(pos.quantity);
+            total += price * pos.exact_quantity_dec;
         }
         Money { amount: total, currency: self.base_currency.clone() }
     }
@@ -373,8 +413,8 @@ impl PortfolioEngine {
                 .and_then(|p| Decimal::from_str(p).ok())
                 .unwrap_or(pos.cost_basis.amount);
             match pos.side {
-                PositionSide::Long => total += price * Decimal::from(pos.quantity),
-                PositionSide::Short => total -= price * Decimal::from(pos.quantity),
+                PositionSide::Long => total += price * pos.exact_quantity_dec,
+                PositionSide::Short => total -= price * pos.exact_quantity_dec,
                 PositionSide::Flat => {}
             }
         }
@@ -394,7 +434,7 @@ mod tests {
 
         fn apply(engine: &mut PortfolioEngine, instrument: &str, side: &str, qty: u64, price: i64) {
             engine
-                .apply_fill(instrument, side, qty, &Money::new(&price.to_string(), "USD"))
+                .apply_fill(instrument, side, qty, &Money::new(&price.to_string(), "USD"), None)
                 .unwrap();
         }
 
@@ -588,14 +628,14 @@ mod tests {
     #[test]
     fn test_invalid_side_returns_error() {
         let mut e = engine();
-        let result = e.apply_fill("AAPL", "invalid", 100, &Money::new("50", "USD"));
+        let result = e.apply_fill("AAPL", "invalid", 100, &Money::new("50", "USD"), None);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_zero_quantity_returns_error() {
         let mut e = engine();
-        let result = e.apply_fill("AAPL", "buy", 0, &Money::new("50", "USD"));
+        let result = e.apply_fill("AAPL", "buy", 0, &Money::new("50", "USD"), None);
         assert!(result.is_err());
     }
 
@@ -619,5 +659,62 @@ mod tests {
         let goog = e.get_position("GOOG").unwrap();
         assert_eq!(goog.side, PositionSide::Short);
         assert_eq!(goog.quantity, 50);
+    }
+
+    #[test]
+    fn test_apply_fill_with_fees_debits_cash_and_realized_pnl() {
+        let mut e = engine();
+        e.apply_fill("AAPL", "buy", 100, &Money::new("50", "USD"), Some(&Money::new("2.50", "USD"))).unwrap();
+        assert_eq!(e.get_cash_balance(), Money::new("94997.50", "USD"));
+        assert_eq!(e.total_fees, Money::new("2.50", "USD"));
+        assert_eq!(e.get_realized_pnl(), Money::new("-2.50", "USD"));
+
+        e.apply_fill("AAPL", "sell", 100, &Money::new("60", "USD"), Some(&Money::new("3.00", "USD"))).unwrap();
+        assert_eq!(e.get_cash_balance(), Money::new("100994.50", "USD"));
+        assert_eq!(e.total_fees, Money::new("5.50", "USD"));
+        assert_eq!(e.get_realized_pnl(), Money::new("994.50", "USD"));
+    }
+
+    #[test]
+    fn test_apply_fill_rejects_negative_or_mismatched_currency_fee() {
+        let mut e = engine();
+        assert!(e.apply_fill("AAPL", "buy", 10, &Money::new("50", "USD"), Some(&Money::new("-1.00", "USD"))).is_err());
+        assert!(e.apply_fill("AAPL", "buy", 10, &Money::new("50", "USD"), Some(&Money::new("1.00", "EUR"))).is_err());
+        assert_eq!(e.get_cash_balance(), Money::new("100000", "USD"));
+        assert!(e.get_position("AAPL").is_none());
+    }
+
+    #[test]
+    fn test_apply_decimal_fill_tracks_fractional_crypto() {
+        let mut e = engine();
+        e.apply_decimal_fill(
+            "BTC/USD",
+            "buy",
+            &Quantity::new("0.025"),
+            &Money::new("60000", "USD"),
+            Some(&Money::new("3.75", "USD")),
+        ).unwrap();
+
+        let pos = e.get_position("BTC/USD").unwrap();
+        assert_eq!(pos.side, PositionSide::Long);
+        assert_eq!(pos.exact_quantity(), Quantity::new("0.025"));
+        assert_eq!(pos.quantity_str(), "0.025");
+        assert_eq!(e.get_cash_balance(), Money::new("98496.25", "USD"));
+        assert_eq!(e.total_gross_exposure(), Money::new("1500.000", "USD"));
+
+        let upnl = e.get_unrealized_pnl("BTC/USD", &Money::new("64000", "USD")).unwrap();
+        assert_eq!(upnl, Money::new("100.000", "USD"));
+
+        e.apply_decimal_fill(
+            "BTC/USD",
+            "sell",
+            &Quantity::new("0.010"),
+            &Money::new("64000", "USD"),
+            Some(&Money::new("1.60", "USD")),
+        ).unwrap();
+        let pos2 = e.get_position("BTC/USD").unwrap();
+        assert_eq!(pos2.exact_quantity(), Quantity::new("0.015"));
+        // Realized: (64000 - 60000) * 0.010 - 3.75 - 1.60 = 40 - 5.35 = 34.65
+        assert_eq!(e.get_realized_pnl(), Money::new("34.650", "USD"));
     }
 }

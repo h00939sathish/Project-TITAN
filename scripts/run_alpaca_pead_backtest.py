@@ -103,26 +103,24 @@ def main() -> None:
         cost_model=ibkr_cost,
     )
 
-    # 2. Alpaca Retail ($0 comm, $0 ETB borrow)
+    # 2. Alpaca Retail ($0 comm, $0 ETB borrow, exact side-aware SEC/TAF/CAT)
     print("[2/3] Running OOS Backtest under Alpaca Retail Schedule...", flush=True)
     alpaca_model = AlpacaEquityCostModel.standard_retail()
-    alpaca_sched = alpaca_model.to_venue_cost_schedule()
     res_alpaca = simulate_pit_pead_portfolio(
         oos_univ,
         oos_scores,
         hypothesis_id="PEAD_OOS_ALPACA",
-        cost_model=alpaca_sched,
+        cost_model=alpaca_model,
     )
 
     # 3. Alpaca Adversarial Stress
     print("[3/3] Running OOS Backtest under Alpaca Stressed Adverse Schedule...", flush=True)
     alpaca_stress_model = AlpacaEquityCostModel.stressed_adverse()
-    alpaca_stress_sched = alpaca_stress_model.to_venue_cost_schedule()
     res_stress = simulate_pit_pead_portfolio(
         oos_univ,
         oos_scores,
         hypothesis_id="PEAD_OOS_STRESS",
-        cost_model=alpaca_stress_sched,
+        cost_model=alpaca_stress_model,
     )
 
     print("\n" + "=" * 78)

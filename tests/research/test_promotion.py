@@ -139,3 +139,23 @@ def test_promotion_rejects_missing_or_mismatched_digest_artifact(temp_db):
     assert result["passed"] is False
     assert any("noncanonical_simulation_evidence" in r for r in result["reasons"])
 
+
+def test_strategy_return_series_accepts_alpaca_cost_model(monkeypatch):
+    import titan.research.promotion as promotion_mod
+    from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
+    from titan.research.promotion import _strategy_return_series
+
+    class Threshold:
+        def __call__(self, bar):
+            return "BUY" if bar["close"] == 100.0 else ("SELL" if bar["close"] == 110.0 else None)
+
+    monkeypatch.setattr(
+        promotion_mod,
+        "get_registry",
+        lambda: type("Reg", (), {"get": staticmethod(lambda _id: type("R", (), {"factory": staticmethod(lambda p: Threshold())})())})(),
+    )
+    bars = [{"close": 100.0}, {"close": 110.0}, {"close": 110.0}]
+    ret_std = _strategy_return_series("s", {}, bars, cost_model=AlpacaEquityCostModel.standard_retail())
+    ret_stress = _strategy_return_series("s", {}, bars, cost_model=AlpacaEquityCostModel.stressed_adverse())
+    assert ret_stress[1] < ret_std[1]
+
