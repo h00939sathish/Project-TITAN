@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from scripts.run_eod_debate import grade_strategies_from_file, main, write_eod_report
 from titan.operations.alpaca_eod_facts import EodFactPacket, FillSummary
 from titan.research.eod_debate import (
     DebateTranscript,
     MultiModelDebateRunner,
     SeatOpinion,
 )
+from titan.research.strategy_grader import StrategyGrade
 
 
 class _WorkingSeat:
@@ -152,3 +156,134 @@ def test_transcript_to_dict_serializes_fields() -> None:
         ],
         "synthesis": "Advisory panel (COMPLETE): claude=KEEP",
     }
+
+
+def test_write_eod_report_writes_markdown_and_json(tmp_path: Path) -> None:
+    pkt = _sample_packet()
+    transcript = MultiModelDebateRunner([_WorkingSeat("claude", "KEEP")]).run(pkt)
+    grades = [StrategyGrade("CM-001", "WATCH", ("accumulating soak evidence",))]
+
+    md_path, json_path = write_eod_report(tmp_path, pkt, transcript, grades)
+
+    assert md_path.exists()
+    assert json_path.exists()
+    text = md_path.read_text(encoding="utf-8")
+    assert "2026-12-01" in text
+    assert "COMPLETE" in text
+    assert "CM-001: WATCH" in text
+
+
+def test_grade_strategies_from_file_grades_metrics_list(tmp_path: Path) -> None:
+    metrics_path = tmp_path / "metrics.json"
+    metrics_path.write_text(
+        json.dumps([
+            {
+                "strategy_id": "CM-001",
+                "days_observed": 25,
+                "trade_count": 25,
+                "net_sharpe": 1.5,
+                "max_drawdown": 0.04,
+                "avg_slippage_bps": 1.2,
+            },
+            {
+                "strategy_id": "CM-002",
+                "days_observed": 3,
+                "trade_count": 2,
+                "net_sharpe": 0.8,
+                "max_drawdown": 0.02,
+                "avg_slippage_bps": 1.0,
+            },
+        ]),
+        encoding="utf-8",
+    )
+
+    grades = grade_strategies_from_file(metrics_path)
+
+    assert [g.strategy_id for g in grades] == ["CM-001", "CM-002"]
+    assert [g.grade for g in grades] == ["PROMOTE_CANDIDATE", "WATCH"]
+
+
+def test_main_grades_metrics_json_and_sends_telegram_when_enabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics_path = tmp_path / "metrics.json"
+    metrics_path.write_text(
+        json.dumps([
+            {
+                "strategy_id": "CM-001",
+                "days_observed": 25,
+                "trade_count": 25,
+                "net_sharpe": 1.5,
+                "max_drawdown": 0.04,
+                "avg_slippage_bps": 1.2,
+            }
+        ]),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "reports"
+    sent_messages: list[str] = []
+
+    monkeypatch.setattr("alpaca.trading.client.TradingClient", lambda *a, **kw: object())
+    monkeypatch.setattr("scripts.run_eod_debate.collect_alpaca_eod_facts", lambda day, client: _sample_packet())
+    monkeypatch.setattr(
+        "scripts.run_eod_debate.build_configured_seats",
+        lambda: [_WorkingSeat("claude", "KEEP"), _OfflineSeat("codex")],
+    )
+    monkeypatch.setattr(
+        "scripts.daily_telegram_report._send_telegram",
+        lambda text: sent_messages.append(text) or True,
+    )
+
+    rc = main([
+        "2026-12-01",
+        "--out-dir",
+        str(out_dir),
+        "--metrics-json",
+        str(metrics_path),
+        "--send-telegram",
+    ])
+
+    assert rc == 0
+    payload = json.loads((out_dir / "2026-12-01.json").read_text(encoding="utf-8"))
+    assert payload["grades"] == [
+        {
+            "strategy_id": "CM-001",
+            "grade": "PROMOTE_CANDIDATE",
+            "reasons": ["20d soak & Sharpe >= 1.20 met"],
+        }
+    ]
+    assert len(sent_messages) == 1
+    summary = sent_messages[0]
+    assert "2026-12-01" in summary
+    assert "100,500.00" in summary
+    assert "+500.00" in summary
+    assert "INCOMPLETE" in summary
+    assert "codex" in summary
+    assert "CM-001: PROMOTE_CANDIDATE" in summary
+
+
+def test_main_omits_telegram_and_grades_when_flags_not_passed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir = tmp_path / "reports"
+    sent_messages: list[str] = []
+
+    monkeypatch.setattr("alpaca.trading.client.TradingClient", lambda *a, **kw: object())
+    monkeypatch.setattr("scripts.run_eod_debate.collect_alpaca_eod_facts", lambda day, client: _sample_packet())
+    monkeypatch.setattr(
+        "scripts.run_eod_debate.build_configured_seats",
+        lambda: [_WorkingSeat("claude", "KEEP")],
+    )
+    monkeypatch.setattr(
+        "scripts.daily_telegram_report._send_telegram",
+        lambda text: sent_messages.append(text) or True,
+    )
+
+    rc = main(["2026-12-01", "--out-dir", str(out_dir)])
+
+    assert rc == 0
+    assert sent_messages == []
+    payload = json.loads((out_dir / "2026-12-01.json").read_text(encoding="utf-8"))
+    assert payload["grades"] == []
