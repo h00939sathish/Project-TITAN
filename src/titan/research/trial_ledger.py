@@ -18,11 +18,22 @@ EXCLUDED_FAMILIES = frozenset({
 
 EXCLUDED_HYPOTHESIS_IDS = frozenset({
     "EQ-009",
+    *(f"EXP-{i:05d}" for i in range(16, 28)),
     "EXP-00033",
     "CRYPTO-001",
     "CRYPTO-002",
     "CRYPTO-003",
 })
+
+
+def _normalize_inputs(hypothesis_id: str, family: str) -> tuple[str, str]:
+    norm_id = hypothesis_id.strip().upper()
+    norm_family = family.strip().lower()
+    if not norm_id:
+        raise ValueError("hypothesis_id must not be blank")
+    if not norm_family:
+        raise ValueError("family must not be blank")
+    return norm_id, norm_family
 
 
 @dataclass(frozen=True)
@@ -66,14 +77,15 @@ class DailyTrialLedger:
         return round(self.base_min_sharpe + 0.15 * math.log1p(n - 1), 4)
 
     def admit(self, hypothesis_id: str, family: str, date_utc: date) -> TrialDecision:
+        norm_id, norm_family = _normalize_inputs(hypothesis_id, family)
         records = self._load_records()
         cumulative = len(records)
         hurdle = self.adjusted_sharpe_hurdle(cumulative + 1)
 
-        if hypothesis_id.strip() in EXCLUDED_HYPOTHESIS_IDS or family.strip() in EXCLUDED_FAMILIES:
+        if norm_id in EXCLUDED_HYPOTHESIS_IDS or norm_family in EXCLUDED_FAMILIES:
             return TrialDecision(False, "REJECTED_EXCLUDED_FAMILY", cumulative, hurdle)
 
-        if any(r.get("hypothesis_id") == hypothesis_id for r in records):
+        if any(str(r.get("hypothesis_id", "")).strip().upper() == norm_id for r in records):
             return TrialDecision(False, "REJECTED_DUPLICATE_ID", cumulative, hurdle)
 
         day_str = date_utc.isoformat()
@@ -91,13 +103,20 @@ class DailyTrialLedger:
         oos_sharpe: float,
         status: str,
     ) -> None:
+        norm_id, norm_family = _normalize_inputs(hypothesis_id, family)
+        if isinstance(oos_sharpe, bool):
+            raise ValueError("oos_sharpe must be a finite number, not bool")
+        sharpe_val = float(oos_sharpe)
+        if not math.isfinite(sharpe_val):
+            raise ValueError("oos_sharpe must be finite")
+
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "date_utc": date_utc.isoformat(),
-            "hypothesis_id": hypothesis_id,
-            "family": family,
-            "oos_sharpe": float(oos_sharpe),
+            "hypothesis_id": norm_id,
+            "family": norm_family,
+            "oos_sharpe": sharpe_val,
             "status": status,
         }
         with self.ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(payload, sort_keys=True) + "\n")
+            fh.write(json.dumps(payload, sort_keys=True, allow_nan=False) + "\n")
