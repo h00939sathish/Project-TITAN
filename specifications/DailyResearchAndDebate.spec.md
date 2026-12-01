@@ -8,7 +8,7 @@
 
 ## Boundary / Ownership
 
-- **Owns:** `DailyTrialLedger`, `AlpacaEodFactCollector`, `MultiModelDebateRunner`, `StrategyGrader`.
+- **Owns:** `DailyTrialLedger`, `collect_alpaca_eod_facts`, `MultiModelDebateRunner`, `grade_strategy`.
 - **Never Touches:** `PaperTradingEngine.submit_intent`, `RiskGate` limits, `PromotionCertificateRegistry` signing keys, or `research/protocol_WF_v2_PRE_FROZEN.md`.
 
 ## State Machine & Contracts
@@ -19,6 +19,6 @@
 
 ## Metrics, Verification, Rollback
 
-- **Metrics:** `research.trial_ledger.admitted`, `research.trial_ledger.rejected`, `eod_debate.status{COMPLETE|INCOMPLETE}`, `strategy_grader.grade{KEEP|WATCH|RETIRE|PROMOTE_CANDIDATE}`.
+- **Metrics:** `research.trial_ledger.admitted`, `research.trial_ledger.rejected`, `eod_debate.runs{status}`, `strategy_grader.grades{grade}`.
 - **Verification:** Run `.venv/Scripts/python.exe -m pytest tests/research/test_trial_ledger.py tests/operations/test_alpaca_eod_facts.py tests/research/test_eod_debate.py tests/research/test_strategy_grader.py -v` and `.venv/Scripts/python.exe scripts/check_adr_gate.py`.
 - **Rollback:** Revert `scripts/run_eod_report.sh` to invoke `scripts/daily_telegram_report.py` only; keep ledger and report archives intact.

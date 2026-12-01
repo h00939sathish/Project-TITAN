@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import copy
+import logging
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
+from titan.operations._metrics_integration import eod_debate_runs
 from titan.operations.alpaca_eod_facts import EodFactPacket
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -24,7 +29,9 @@ class ModelSeat(Protocol):
 
     seat_id: str
 
-    def review(self, packet_dict: dict[str, Any], prior_opinions: list[SeatOpinion]) -> SeatOpinion:
+    def review(
+        self, packet_dict: dict[str, Any], prior_opinions: list[SeatOpinion]
+    ) -> SeatOpinion:
         """Review the EOD fact packet and prior seat opinions."""
         ...
 
@@ -56,24 +63,43 @@ class MultiModelDebateRunner:
     def __init__(self, seats: Sequence[ModelSeat]) -> None:
         if not seats:
             raise ValueError("MultiModelDebateRunner requires at least one configured seat")
+        seen_ids: set[str] = set()
+        for seat in seats:
+            raw_id = getattr(seat, "seat_id", None)
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise ValueError("Every debate seat must have a non-blank seat_id")
+            norm_id = raw_id.strip()
+            if norm_id in seen_ids:
+                raise ValueError(f"Duplicate debate seat_id: {raw_id!r}")
+            seen_ids.add(norm_id)
         self.seats = tuple(seats)
 
     def run(self, packet: EodFactPacket) -> DebateTranscript:
         """Execute sequential seat reviews and record any failed or invalid seats honestly."""
-        packet_dict = packet.to_dict()
+        base_packet_dict = packet.to_dict()
         opinions: list[SeatOpinion] = []
         missing: list[str] = []
 
         for seat in self.seats:
             try:
-                # Pass a copy of prior opinions so a seat cannot mutate accumulated history.
-                opinion = seat.review(packet_dict, list(opinions))
+                opinion = seat.review(copy.deepcopy(base_packet_dict), list(opinions))
                 if not isinstance(opinion, SeatOpinion):
                     raise TypeError(
-                        f"Seat {seat.seat_id!r} returned {type(opinion).__name__}, expected SeatOpinion"
+                        f"Seat {seat.seat_id!r} returned {type(opinion).__name__}, "
+                        "expected SeatOpinion"
                     )
+                if opinion.seat_id != seat.seat_id:
+                    raise ValueError(
+                        f"Seat {seat.seat_id!r} returned mismatched seat_id "
+                        f"{opinion.seat_id!r}"
+                    )
+                if not isinstance(opinion.verdict, str) or not opinion.verdict.strip():
+                    raise ValueError(f"Seat {seat.seat_id!r} returned blank verdict")
+                if not isinstance(opinion.critique, str) or not opinion.critique.strip():
+                    raise ValueError(f"Seat {seat.seat_id!r} returned blank critique")
                 opinions.append(opinion)
-            except Exception:
+            except Exception as exc:
+                logger.warning("Debate seat %s failed: %s", seat.seat_id, exc)
                 missing.append(seat.seat_id)
 
         status = "COMPLETE" if not missing else "INCOMPLETE"
@@ -84,6 +110,7 @@ class MultiModelDebateRunner:
             missing_note = f" | missing={','.join(missing)}" if missing else ""
             synthesis = f"Advisory panel ({status}): {verdict_summary}{missing_note}"
 
+        eod_debate_runs.inc(tags={"status": status})
         return DebateTranscript(
             trading_date=packet.trading_date,
             status=status,
