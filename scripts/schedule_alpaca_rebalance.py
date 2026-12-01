@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 from zoneinfo import ZoneInfo
@@ -54,6 +54,28 @@ class SchedulerCycleResult:
     trading_date: str
     next_target_et: Optional[datetime] = None
     summary: Optional[Any] = None
+
+
+@dataclass(frozen=True)
+class EodDebateResult:
+    """Structured outcome of a post-close EOD debate trigger evaluation."""
+
+    executed: bool
+    skipped: bool
+    reason_code: str
+    cycle_key: str
+    trading_date: str
+
+
+@dataclass(frozen=True)
+class _ClockReading:
+    clk_ts: Optional[datetime] = None
+    now_et: Optional[datetime] = None
+    et_date: Optional[date] = None
+    trading_date: str = ""
+    is_open: bool = False
+    next_open: Any = None
+    error_kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -173,6 +195,61 @@ def _next_trading_target(
     )
 
 
+def _read_validated_clock(
+    *,
+    clock_provider: Callable[[], Any],
+    wall_clock: Callable[[], datetime],
+    max_clock_age_seconds: float,
+) -> _ClockReading:
+    try:
+        clock = clock_provider()
+    except Exception:
+        return _ClockReading(error_kind="UNAVAILABLE")
+
+    if clock is None:
+        return _ClockReading(error_kind="UNAVAILABLE")
+
+    clk_ts = getattr(clock, "timestamp", None)
+    is_open = getattr(clock, "is_open", None)
+    next_open = getattr(clock, "next_open", None)
+
+    if not _is_aware_datetime(clk_ts) or not isinstance(is_open, bool):
+        return _ClockReading(error_kind="UNAVAILABLE")
+
+    try:
+        wall_now = wall_clock()
+    except Exception:
+        return _ClockReading(error_kind="UNAVAILABLE")
+
+    if not _is_aware_datetime(wall_now):
+        return _ClockReading(error_kind="UNAVAILABLE")
+
+    now_et = clk_ts.astimezone(_NY_TZ)
+    et_date = now_et.date()
+    trading_date = et_date.isoformat()
+
+    if abs((wall_now - clk_ts).total_seconds()) > max_clock_age_seconds:
+        return _ClockReading(
+            clk_ts=clk_ts,
+            now_et=now_et,
+            et_date=et_date,
+            trading_date=trading_date,
+            is_open=is_open,
+            next_open=next_open,
+            error_kind="STALE",
+        )
+
+    return _ClockReading(
+        clk_ts=clk_ts,
+        now_et=now_et,
+        et_date=et_date,
+        trading_date=trading_date,
+        is_open=is_open,
+        next_open=next_open,
+        error_kind="",
+    )
+
+
 def _validate_session_clock(
     *,
     resolved_account_id: str,
@@ -196,9 +273,12 @@ def _validate_session_clock(
         sleep_cap_seconds=sleep_cap_seconds,
     )
 
-    try:
-        clock = clock_provider()
-    except Exception:
+    reading = _read_validated_clock(
+        clock_provider=clock_provider,
+        wall_clock=wall_clock,
+        max_clock_age_seconds=max_clock_age_seconds,
+    )
+    if reading.error_kind == "UNAVAILABLE":
         return _SessionVerdict(
             kind="SKIP",
             reason_code="SCHEDULER_CLOCK_UNAVAILABLE",
@@ -206,50 +286,15 @@ def _validate_session_clock(
             trading_date="",
         )
 
-    if clock is None:
-        return _SessionVerdict(
-            kind="SKIP",
-            reason_code="SCHEDULER_CLOCK_UNAVAILABLE",
-            cycle_key="",
-            trading_date="",
-        )
-
-    clk_ts = getattr(clock, "timestamp", None)
-    is_open = getattr(clock, "is_open", None)
-    next_open = getattr(clock, "next_open", None)
-
-    if not _is_aware_datetime(clk_ts) or not isinstance(is_open, bool):
-        return _SessionVerdict(
-            kind="SKIP",
-            reason_code="SCHEDULER_CLOCK_UNAVAILABLE",
-            cycle_key="",
-            trading_date="",
-        )
-
-    try:
-        wall_now = wall_clock()
-    except Exception:
-        return _SessionVerdict(
-            kind="SKIP",
-            reason_code="SCHEDULER_CLOCK_UNAVAILABLE",
-            cycle_key="",
-            trading_date="",
-        )
-
-    if not _is_aware_datetime(wall_now):
-        return _SessionVerdict(
-            kind="SKIP",
-            reason_code="SCHEDULER_CLOCK_UNAVAILABLE",
-            cycle_key="",
-            trading_date="",
-        )
-
-    now_et = clk_ts.astimezone(_NY_TZ)
-    et_date = now_et.date()
-    trading_date = et_date.isoformat()
+    assert reading.now_et is not None and reading.et_date is not None
+    now_et = reading.now_et
+    et_date = reading.et_date
+    trading_date = reading.trading_date
+    is_open = reading.is_open
+    next_open = reading.next_open
     cycle_key = derive_cycle_key(resolved_account_id, strategy_id, trading_date)
 
-    if abs((wall_now - clk_ts).total_seconds()) > max_clock_age_seconds:
+    if reading.error_kind == "STALE":
         return _SessionVerdict(
             kind="SKIP",
             reason_code="SCHEDULER_CLOCK_STALE",
@@ -574,6 +619,138 @@ def run_scheduler_cycle(
     )
 
 
+def _default_eod_debate_runner(trading_date: str) -> int:
+    """Invoke the read-only EOD debate runner with Telegram summary enabled."""
+    from scripts import run_eod_debate
+
+    return run_eod_debate.main([trading_date, "--send-telegram"])
+
+
+def maybe_run_eod_debate_after_close(
+    *,
+    dry_run: bool = True,
+    enable_eod_debate: bool = True,
+    eod_delay_minutes: int = 5,
+    account_id: Optional[str] = None,
+    strategy_id: str = "daily-rebalance",
+    clock_provider: Optional[Callable[[], Any]] = None,
+    wall_clock: Optional[Callable[[], datetime]] = None,
+    is_trading_day_fn: Optional[Callable[[date], bool]] = None,
+    is_early_close_fn: Optional[Callable[[date], bool]] = None,
+    eod_debate_fn: Optional[Callable[[str], Any]] = None,
+    state_path: Optional[Union[str, Path]] = None,
+    max_clock_age_seconds: float = 60.0,
+) -> EodDebateResult:
+    """Trigger the EOD debate once per trading date after market close in live mode."""
+    if (
+        isinstance(eod_delay_minutes, bool)
+        or not isinstance(eod_delay_minutes, int)
+        or eod_delay_minutes < 0
+    ):
+        raise ValueError(
+            f"eod_delay_minutes must be a non-negative integer, got {eod_delay_minutes!r}"
+        )
+    _validate_positive_finite("max_clock_age_seconds", max_clock_age_seconds)
+
+    if dry_run:
+        return EodDebateResult(False, True, "EOD_DEBATE_DISABLED_IN_DRY_RUN", "", "")
+    if not enable_eod_debate:
+        return EodDebateResult(False, True, "EOD_DEBATE_DISABLED", "", "")
+
+    resolved_account_id = _resolve_account_id(account_id)
+    resolved_state_path = _resolve_state_path(state_path)
+    clock_impl = clock_provider or _default_clock_provider
+    wall_impl = wall_clock or _default_wall_clock
+    trading_day_impl = is_trading_day_fn or is_trading_day
+    early_close_impl = is_early_close_fn or is_early_close
+    eod_debate_impl = eod_debate_fn or _default_eod_debate_runner
+
+    reading = _read_validated_clock(
+        clock_provider=clock_impl,
+        wall_clock=wall_impl,
+        max_clock_age_seconds=max_clock_age_seconds,
+    )
+    if reading.error_kind == "UNAVAILABLE":
+        return EodDebateResult(False, True, "EOD_DEBATE_CLOCK_UNAVAILABLE", "", "")
+
+    assert reading.now_et is not None and reading.et_date is not None
+    now_et = reading.now_et
+    et_date = reading.et_date
+    trading_date = reading.trading_date
+    debate_strategy_id = f"{strategy_id}:eod-debate"
+    eod_cycle_key = derive_cycle_key(resolved_account_id, debate_strategy_id, trading_date)
+
+    if reading.error_kind == "STALE":
+        return EodDebateResult(
+            False, True, "EOD_DEBATE_CLOCK_STALE", eod_cycle_key, trading_date
+        )
+
+    if now_et.weekday() >= 5 or not trading_day_impl(et_date):
+        return EodDebateResult(
+            False, True, "EOD_DEBATE_HOLIDAY_CLOSED", eod_cycle_key, trading_date
+        )
+
+    early = bool(early_close_impl(et_date))
+    close_et = now_et.replace(hour=13 if early else 16, minute=0, second=0, microsecond=0)
+    eod_target_et = close_et + timedelta(minutes=eod_delay_minutes)
+    if reading.is_open or now_et < eod_target_et:
+        return EodDebateResult(
+            False, True, "EOD_DEBATE_NOT_DUE", eod_cycle_key, trading_date
+        )
+
+    try:
+        ledger = _load_ledger(resolved_state_path)
+    except _CorruptLedgerError:
+        return EodDebateResult(
+            False, True, "EOD_DEBATE_LEDGER_CORRUPT", eod_cycle_key, trading_date
+        )
+
+    existing = ledger["cycles"].get(eod_cycle_key)
+    if isinstance(existing, dict) and existing.get("status") in _TERMINAL_OR_ACTIVE_STATUSES:
+        return EodDebateResult(
+            False, True, "EOD_DEBATE_DUPLICATE_CYCLE", eod_cycle_key, trading_date
+        )
+
+    ledger["cycles"][eod_cycle_key] = {
+        "status": "in_flight",
+        "trading_date": trading_date,
+        "account_id": resolved_account_id,
+        "strategy_id": debate_strategy_id,
+        "updated_at": _wall_iso(wall_impl),
+    }
+    _write_ledger_atomic(resolved_state_path, ledger)
+
+    error_msg: Optional[str] = None
+    try:
+        outcome = eod_debate_impl(trading_date)
+        if not isinstance(outcome, bool) and isinstance(outcome, int) and outcome != 0:
+            error_msg = f"ExitCode: {outcome}"
+    except Exception as exc:
+        error_msg = f"{type(exc).__name__}: {exc}"
+
+    if error_msg is not None:
+        ledger["cycles"][eod_cycle_key] = {
+            "status": "halted_on_error",
+            "trading_date": trading_date,
+            "account_id": resolved_account_id,
+            "strategy_id": debate_strategy_id,
+            "updated_at": _wall_iso(wall_impl),
+            "error": error_msg,
+        }
+        _write_ledger_atomic(resolved_state_path, ledger)
+        return EodDebateResult(False, False, "EOD_DEBATE_FAILED", eod_cycle_key, trading_date)
+
+    ledger["cycles"][eod_cycle_key] = {
+        "status": "completed",
+        "trading_date": trading_date,
+        "account_id": resolved_account_id,
+        "strategy_id": debate_strategy_id,
+        "updated_at": _wall_iso(wall_impl),
+    }
+    _write_ledger_atomic(resolved_state_path, ledger)
+    return EodDebateResult(True, False, "EOD_DEBATE_EXECUTED", eod_cycle_key, trading_date)
+
+
 def wait_and_execute_rebalance(
     target_hour_et: int = 10,
     target_minute_et: int = 30,
@@ -596,6 +773,9 @@ def wait_and_execute_rebalance(
     post_execution_cooldown_seconds: float = 1800.0,
     error_backoff_seconds: float = 30.0,
     skip_backoff_seconds: float = 300.0,
+    enable_eod_debate: bool = True,
+    eod_delay_minutes: int = 5,
+    eod_debate_fn: Optional[Callable[[str], Any]] = None,
 ) -> list[SchedulerCycleResult]:
     """Run the scheduler loop up to ``max_cycles`` (or indefinitely when ``None``)."""
     sleep_impl = sleep_fn or time.sleep
@@ -638,6 +818,37 @@ def wait_and_execute_rebalance(
             )
             results.append(result)
 
+            if not dry_run and enable_eod_debate:
+                try:
+                    eod_res = maybe_run_eod_debate_after_close(
+                        dry_run=dry_run,
+                        enable_eod_debate=enable_eod_debate,
+                        eod_delay_minutes=eod_delay_minutes,
+                        account_id=account_id,
+                        strategy_id=strategy_id,
+                        clock_provider=clock_provider,
+                        wall_clock=wall_clock,
+                        is_trading_day_fn=is_trading_day_fn,
+                        is_early_close_fn=is_early_close_fn,
+                        eod_debate_fn=eod_debate_fn,
+                        state_path=state_path,
+                        max_clock_age_seconds=max_clock_age_seconds,
+                    )
+                    if eod_res.executed:
+                        print(
+                            f"EOD debate executed for {eod_res.trading_date} "
+                            f"(cycle={eod_res.cycle_key}).",
+                            flush=True,
+                        )
+                    elif eod_res.reason_code == "EOD_DEBATE_FAILED":
+                        print(
+                            f"Warning: EOD debate failed for {eod_res.trading_date} "
+                            f"(cycle={eod_res.cycle_key}).",
+                            flush=True,
+                        )
+                except Exception as eod_exc:
+                    print(f"Warning: EOD debate hook error: {eod_exc}", flush=True)
+
             if max_cycles is not None and attempts >= max_cycles:
                 break
 
@@ -665,19 +876,55 @@ def wait_and_execute_rebalance(
     return results
 
 
-if __name__ == "__main__":
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="TITAN Alpaca Rebalance Scheduler Daemon")
-    parser.add_argument("--live", action="store_true", help="Execute live paper orders (default is dry-run)")
-    parser.add_argument("--hour", type=int, default=10, help="Target hour in Eastern Time (default 10)")
-    parser.add_argument("--minute", type=int, default=30, help="Target minute in Eastern Time (default 30)")
-    parser.add_argument("--account-id", type=str, default=None, help="Account identifier for cycle key derivation")
-    parser.add_argument("--state-path", type=str, default=None, help="Path to persistent scheduler cycle ledger JSON")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--live", action="store_true", help="Execute live paper orders (default is dry-run)"
+    )
+    parser.add_argument(
+        "--hour", type=int, default=10, help="Target hour in Eastern Time (default 10)"
+    )
+    parser.add_argument(
+        "--minute", type=int, default=30, help="Target minute in Eastern Time (default 30)"
+    )
+    parser.add_argument(
+        "--account-id",
+        type=str,
+        default=None,
+        help="Account identifier for cycle key derivation",
+    )
+    parser.add_argument(
+        "--state-path",
+        type=str,
+        default=None,
+        help="Path to persistent scheduler cycle ledger JSON",
+    )
+    parser.add_argument(
+        "--no-eod-debate",
+        action="store_true",
+        help="Disable automatic post-close EOD debate trigger in --live mode",
+    )
+    parser.add_argument(
+        "--eod-delay-minutes",
+        type=int,
+        default=5,
+        help="Minutes after market close before triggering EOD debate (default 5)",
+    )
+    return parser
 
+
+def main(argv: Optional[list[str]] = None) -> None:
+    args = _build_arg_parser().parse_args(argv)
     wait_and_execute_rebalance(
         target_hour_et=args.hour,
         target_minute_et=args.minute,
         dry_run=not args.live,
         account_id=args.account_id,
         state_path=args.state_path,
+        enable_eod_debate=not args.no_eod_debate,
+        eod_delay_minutes=args.eod_delay_minutes,
     )
+
+
+if __name__ == "__main__":
+    main()

@@ -43,7 +43,8 @@ Prevent `scripts/schedule_alpaca_rebalance.py` from invoking the rebalance runne
 ## Commands
 
 - `run_scheduler_cycle(...) -> SchedulerCycleResult`: evaluates clock + calendar + duplicate cycle state for one step; sleeps at most one interval if waiting; **re-fetches and re-validates clock immediately after any wait** before triggering `rebalance_fn`; records durable completion/in-flight state cleanly on non-ambiguous skip/success.
-- `wait_and_execute_rebalance(...)`: CLI daemon loop calling `run_scheduler_cycle` up to `max_cycles` (unbounded in daemon mode).
+- `wait_and_execute_rebalance(...)`: CLI daemon loop calling `run_scheduler_cycle` up to `max_cycles` (unbounded in daemon mode). When `dry_run=False` and `enable_eod_debate=True`, each tick also calls `maybe_run_eod_debate_after_close(...)` so live paper sessions automatically run `scripts.run_eod_debate.main([trading_date, "--send-telegram"])` once per trading date after close (`16:05 ET` regular / `13:05 ET` early close, configurable via `eod_delay_minutes`) under a distinct `{strategy_id}:eod-debate` ledger key, recording failures as `halted_on_error` without interrupting the daemon.
+- `maybe_run_eod_debate_after_close(...) -> EodDebateResult`: post-close advisory trigger gated by `dry_run=False`, `enable_eod_debate=True`, clock freshness, trading calendar, market close (`is_open=False` and `now_et >= close_et + eod_delay_minutes`), and atomic ledger cycle-key idempotency (`run_scheduler_cycle` contracts remain unchanged).
 
 ## Events
 
@@ -75,6 +76,7 @@ Strict invariants:
 
 - `scripts/schedule_alpaca_rebalance.py`
 - `scripts/run_live_paper_session.py` (`run_live_paper_rebalance`)
+- `scripts/run_eod_debate.py` (optional post-close advisory hook when `dry_run=False`)
 - `src/titan/data/calendar.py` (`is_trading_day`, `is_early_close`, `next_trading_day`)
 - `src/titan/operations/_metrics_integration.py`
 
@@ -103,6 +105,7 @@ Strict invariants:
 - `trigger_window_seconds: float = 300.0` (must be finite and `> 0`)
 - `TITAN_SCHEDULER_STATE_PATH` (default `.titan_scheduler_state.json`, durable cycle ledger path)
 - `dry_run: bool = True` (`--live` required for non-dry-run mode)
+- `enable_eod_debate: bool = True` (`--no-eod-debate` disables post-close EOD debate hook), `eod_delay_minutes: int = 5` (`--eod-delay-minutes`, non-negative integer)
 
 ## Performance budget
 

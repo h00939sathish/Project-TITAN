@@ -18,12 +18,17 @@ import os
 import signal
 from pathlib import Path
 import sys
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 _PROJECT_SRC = str(Path(__file__).resolve().parent.parent / "src")
 if _PROJECT_SRC not in sys.path:
     sys.path.insert(0, _PROJECT_SRC)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
+
+_NY_TZ = ZoneInfo("America/New_York")
 
 from dotenv import load_dotenv
 
@@ -356,9 +361,51 @@ def _merge_config(args, config: dict) -> None:
         setattr(args, key, cfg_val)
 
 
+def _maybe_trigger_eod_debate(
+    *,
+    mode: str,
+    no_eod_debate: bool,
+    now: datetime,
+    eod_done_dates: set[date],
+    logger: StructuredLogger,
+) -> None:
+    """Trigger post-close EOD debate once per trading day when running broker-paper."""
+    if mode != "broker-paper" or no_eod_debate:
+        return
+    now_et = now.astimezone(_NY_TZ)
+    et_date = now_et.date()
+    if et_date in eod_done_dates:
+        return
+    if not (now_et.hour > 13 or (now_et.hour == 13 and now_et.minute >= 5)):
+        return
+    try:
+        from scripts import schedule_alpaca_rebalance
 
-def main() -> None:
-    load_dotenv()
+        eod_res = schedule_alpaca_rebalance.maybe_run_eod_debate_after_close(
+            dry_run=False,
+            strategy_id="broker-paper",
+        )
+        reason_code = getattr(eod_res, "reason_code", "")
+        if getattr(eod_res, "executed", False):
+            eod_done_dates.add(et_date)
+            logger.info("eod_debate", f"EOD debate executed for {et_date.isoformat()}")
+        elif reason_code in (
+            "EOD_DEBATE_DUPLICATE_CYCLE",
+            "EOD_DEBATE_FAILED",
+            "EOD_DEBATE_HOLIDAY_CLOSED",
+        ):
+            eod_done_dates.add(et_date)
+            if reason_code == "EOD_DEBATE_FAILED":
+                logger.warning(
+                    "eod_debate",
+                    f"EOD debate failed for {et_date.isoformat()} ({reason_code})",
+                )
+    except Exception as e:
+        logger.warning("eod_debate", f"EOD debate check error: {e}")
+        print(f"WARNING: EOD debate check error: {e}", flush=True)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Phase J 90-day paper session runner",
         epilog="Modes: simulation (default, synthetic data OK) | paper-preflight (strict, requires --data-file) | broker-paper (Alpaca paper, requires .env + --data-file)",
@@ -475,6 +522,17 @@ def main() -> None:
         "--dashboard", nargs="?", const=8082, type=int, default=None, metavar="PORT",
         help="Start the TITAN Dashboard server (default port: 8082). Pass a port number to override.",
     )
+    parser.add_argument(
+        "--no-eod-debate",
+        action="store_true",
+        help="Disable automatic post-close EOD debate trigger in broker-paper mode",
+    )
+    return parser
+
+
+def main() -> None:
+    load_dotenv()
+    parser = _build_arg_parser()
     args = parser.parse_args()
 
     if not args.config and Path("session_config.json").exists():
@@ -757,6 +815,7 @@ def main() -> None:
     last_reconcile = 0.0
     last_metrics_dump = 0.0
     cycle_count = 0
+    eod_done_dates: set[date] = set()
 
     while RUNNING:
         cycle_start = time.monotonic()
@@ -925,6 +984,15 @@ def main() -> None:
                     bridge.admitted(instr, intent.side)
             else:
                 logger.warning("strategy", f"Intent rejected for {instr}: {result.rejection_reason}")
+
+        if args.mode == "broker-paper" and not args.no_eod_debate:
+            _maybe_trigger_eod_debate(
+                mode=args.mode,
+                no_eod_debate=args.no_eod_debate,
+                now=now,
+                eod_done_dates=eod_done_dates,
+                logger=logger,
+            )
 
         elapsed = time.monotonic() - cycle_start
         if elapsed < args.interval:
