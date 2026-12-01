@@ -1,6 +1,6 @@
 # ADR-042: Trusted Execution-Certificate Revocation Source and Fail-Closed Verification Contract
 
-- **Status:** Proposed (2026-11-29) — Pending Architecture Council and Risk Owner acceptance
+- **Status:** Accepted (2026-12-01) — Architecture Council and Risk Owner ("approve as both")
 - **Date:** 2026-11-29
 - **Owners:** Architecture Council, Risk Owner, Execution Platform, Security Engineering
 - **Decision scope:** `src/titan/research/promotion_certificate.py`, `src/titan/execution/engine.py`, `scripts/run_live_paper_session.py`, `scripts/revoke_certificate.py`, `docs/runbooks/paper-session.md`, `docs/runbooks/incident.md`, `specifications/Execution.spec.md`, `specifications/FAILURE_MATRIX.md`
@@ -95,4 +95,4 @@
 
 ## Approval
 
-Architecture Council and Risk Owner acceptance of `ADR-042`—together with deployment of production signed revocation bundle rotation and metric scraping/alerting—is required before arming `scripts/run_live_paper_session.py --live`.
+Accepted on 2026-12-01 by the user acting as both **Architecture Council** and **Risk Owner** ("approve as both"). Provisioning production `TITAN_EXEC_REVOCATION_PATH`, `TITAN_EXEC_REVOCATION_PUBKEY`, `TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS`, signed revocation bundle rotation, metric scraping/alerting, and valid human-signed strategy certificates remains required before arming `scripts/run_live_paper_session.py --live`.

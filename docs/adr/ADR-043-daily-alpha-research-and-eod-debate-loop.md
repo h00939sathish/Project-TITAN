@@ -1,6 +1,6 @@
 # ADR-043: Governed Daily Alpha Research, Shadow Tournament, and EOD Multi-Model Debate
 
-- **Status:** Proposed (2026-12-01) — Pending Architecture Council, Research Platform, and Risk Owner acceptance
+- **Status:** Accepted (2026-12-01) — Architecture Council, Research Platform, and Risk Owner ("approve as both")
 - **Date:** 2026-12-01
 - **Owners:** Architecture Council, Research Platform, Risk Owner
 - **Decision scope:** `src/titan/research/trial_ledger.py`, `src/titan/operations/alpaca_eod_facts.py`, `src/titan/research/eod_debate.py`, `src/titan/research/strategy_grader.py`, `scripts/run_eod_debate.py`, `scripts/run_eod_report.sh`
@@ -43,4 +43,4 @@ Project TITAN's research queue (`research/queue.toml`) is stalled on `EXP-00033`
 
 ## Approval
 
-Architecture Council, Research Platform, and Risk Owner acceptance of `ADR-043` is required prior to promoting daily-discovered strategies into paper allocation or enabling live multi-model seat credentials in scheduled EOD jobs.
+Accepted on 2026-12-01 by the user acting as **Architecture Council**, **Research Platform**, and **Risk Owner** ("approve as both"). Does not authorize self-issued `PromotionCertificate`s, bypass `ADR-042` / `RiskGate` controls, reopen closed OHLCV hypotheses, or enable live multi-model seat credentials until adapters and PIT hypothesis data are configured.

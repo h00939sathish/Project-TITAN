@@ -1,7 +1,7 @@
 # Daily Alpha Research & EOD Debate Loop Specification
 
 > **Owner:** Research Platform & Operations Reliability
-> **Status:** Proposed (2026-12-01) — Pending ADR-043 acceptance
+> **Status:** Accepted (2026-12-01) — Architecture Council, Research Platform, and Risk Owner ("approve as both"); ADR-043 accepted
 > **Date:** 2026-12-01
 > **Depends on:** ADR-028, ADR-031, ADR-033, ADR-037, ADR-042, ADR-043
 > **Boundary:** Offline daily trial budgeting, post-close Alpaca Paper/Shadow fact aggregation, advisory multi-model deliberation, and deterministic strategy grading. Holds zero broker order-submission authority.
