@@ -444,6 +444,8 @@ def test_main_grades_metrics_json_and_sends_telegram_when_enabled(
             "2026-12-01",
             "--out-dir",
             str(out_dir),
+            "--backend",
+            "unavailable",
             "--metrics-json",
             str(metrics_path),
             "--send-telegram",
@@ -492,7 +494,9 @@ def test_main_omits_telegram_and_grades_when_flags_not_passed(
         lambda text: sent_messages.append(text) or True,
     )
 
-    rc = main(["2026-12-01", "--out-dir", str(out_dir)])
+    rc = main(
+        ["2026-12-01", "--out-dir", str(out_dir), "--backend", "unavailable"]
+    )
 
     assert rc == 0
     assert sent_messages == []
@@ -548,7 +552,16 @@ def test_main_returns_nonzero_when_telegram_send_fails(
     )
     monkeypatch.setattr("scripts.daily_telegram_report._send_telegram", lambda text: False)
 
-    rc = main(["2026-12-01", "--out-dir", str(tmp_path), "--send-telegram"])
+    rc = main(
+        [
+            "2026-12-01",
+            "--out-dir",
+            str(tmp_path),
+            "--backend",
+            "unavailable",
+            "--send-telegram",
+        ]
+    )
 
     assert rc == 1
     assert "Telegram" in capsys.readouterr().err
@@ -635,3 +648,185 @@ def test_end_to_end_pipeline_integration(tmp_path: Path) -> None:
     assert "CM-001" in data["facts"]["shadow_by_strategy"]
     assert data["debate"]["status"] == "INCOMPLETE"
     assert [g["grade"] for g in data["grades"]] == ["PROMOTE_CANDIDATE", "WATCH"]
+
+
+
+def test_main_defaults_to_second_brain_backend_with_real_seats_when_env_unset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics_path = tmp_path / "metrics.json"
+    metrics_path.write_text(
+        json.dumps(
+            [
+                {
+                    "strategy_id": "CM-001",
+                    "days_observed": 22,
+                    "trade_count": 24,
+                    "net_sharpe": 1.4,
+                    "max_drawdown": 0.04,
+                    "avg_slippage_bps": 1.2,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "reports"
+    calls: list[dict[str, Any]] = []
+
+    def _fake_sb_debate(
+        packet: EodFactPacket,
+        grades: list[StrategyGrade],
+        **kwargs: Any,
+    ) -> DebateTranscript:
+        calls.append({"packet": packet, "grades": list(grades), **kwargs})
+        return DebateTranscript(
+            trading_date=packet.trading_date,
+            status="COMPLETE",
+            missing_seats=(),
+            opinions=(
+                SeatOpinion("claude", "KEEP", "solid fills", "CM-002"),
+            ),
+            synthesis="Advisory panel (COMPLETE): claude=KEEP",
+        )
+
+    monkeypatch.setenv("APCA_API_KEY_ID", "paper-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "paper-secret")
+    monkeypatch.delenv("TITAN_DEBATE_SEATS", raising=False)
+    monkeypatch.setattr("alpaca.trading.client.TradingClient", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        "scripts.run_eod_debate.collect_alpaca_eod_facts",
+        lambda day, client: _sample_packet(),
+    )
+    monkeypatch.setattr(
+        "scripts.run_eod_debate.run_second_brain_eod_debate",
+        _fake_sb_debate,
+    )
+
+    rc = main(
+        [
+            "2026-12-01",
+            "--out-dir",
+            str(out_dir),
+            "--metrics-json",
+            str(metrics_path),
+        ]
+    )
+
+    assert rc == 0
+    assert len(calls) == 1
+    assert calls[0]["seat_names"] is None
+    assert calls[0]["vault_path"] is None
+    assert calls[0]["rounds"] == 1
+    assert calls[0]["workspace"] == "titan"
+    assert calls[0]["task_id"] == ""
+    assert calls[0]["post_note"] is True
+    assert [g.strategy_id for g in calls[0]["grades"]] == ["CM-001"]
+
+    # Whitespace-only TITAN_DEBATE_SEATS also falls back to None (all REAL_SEATS).
+    monkeypatch.setenv("TITAN_DEBATE_SEATS", " ,  ")
+    rc_blank = main(["2026-12-01", "--out-dir", str(out_dir)])
+    assert rc_blank == 0
+    assert calls[1]["seat_names"] is None
+
+
+def test_main_second_brain_backend_forwards_cli_flags_and_env_seats(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir = tmp_path / "reports"
+    vault_dir = tmp_path / "custom_vault"
+    calls: list[dict[str, Any]] = []
+
+    def _fake_sb_debate(
+        packet: EodFactPacket,
+        grades: list[StrategyGrade],
+        **kwargs: Any,
+    ) -> DebateTranscript:
+        calls.append({"packet": packet, "grades": list(grades), **kwargs})
+        return DebateTranscript(
+            trading_date=packet.trading_date,
+            status="COMPLETE",
+            missing_seats=(),
+            opinions=(
+                SeatOpinion("claude", "WATCH", "check slippage", "(none stated)"),
+                SeatOpinion("codex", "KEEP", "within bounds", "CM-003"),
+            ),
+            synthesis="Advisory panel (COMPLETE): claude=WATCH, codex=KEEP",
+        )
+
+    monkeypatch.setenv("APCA_API_KEY_ID", "paper-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "paper-secret")
+    monkeypatch.setenv("TITAN_DEBATE_SEATS", "claude, codex")
+    monkeypatch.setattr("alpaca.trading.client.TradingClient", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        "scripts.run_eod_debate.collect_alpaca_eod_facts",
+        lambda day, client: _sample_packet(),
+    )
+    monkeypatch.setattr(
+        "scripts.run_eod_debate.run_second_brain_eod_debate",
+        _fake_sb_debate,
+    )
+
+    rc = main(
+        [
+            "2026-12-01",
+            "--out-dir",
+            str(out_dir),
+            "--backend",
+            "second-brain",
+            "--vault",
+            str(vault_dir),
+            "--rounds",
+            "2",
+            "--workspace",
+            "custom-ws",
+            "--brain-task-id",
+            "t-20261201-abc123",
+            "--no-brain-post",
+        ]
+    )
+
+    assert rc == 0
+    assert len(calls) == 1
+    assert list(calls[0]["seat_names"]) == ["claude", "codex"]
+    assert str(calls[0]["vault_path"]) == str(vault_dir)
+    assert calls[0]["rounds"] == 2
+    assert calls[0]["workspace"] == "custom-ws"
+    assert calls[0]["task_id"] == "t-20261201-abc123"
+    assert calls[0]["post_note"] is False
+
+
+def test_main_unavailable_backend_does_not_call_second_brain_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sb_calls = 0
+
+    def _fail_sb(*args: Any, **kwargs: Any) -> DebateTranscript:
+        nonlocal sb_calls
+        sb_calls += 1
+        raise AssertionError("second-brain runner should not be called")
+
+    monkeypatch.setenv("APCA_API_KEY_ID", "paper-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "paper-secret")
+    monkeypatch.setattr("alpaca.trading.client.TradingClient", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        "scripts.run_eod_debate.collect_alpaca_eod_facts",
+        lambda day, client: _sample_packet(),
+    )
+    monkeypatch.setattr(
+        "scripts.run_eod_debate.run_second_brain_eod_debate",
+        _fail_sb,
+    )
+    monkeypatch.setattr(
+        "scripts.run_eod_debate.build_configured_seats",
+        lambda: [_WorkingSeat("claude", "KEEP")],
+    )
+
+    rc = main(
+        ["2026-12-01", "--out-dir", str(tmp_path), "--backend", "unavailable"]
+    )
+
+    assert rc == 0
+    assert sb_calls == 0

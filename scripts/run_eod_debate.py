@@ -24,6 +24,7 @@ from titan.research.eod_debate import (
     MultiModelDebateRunner,
     SeatOpinion,
 )
+from titan.research.second_brain_debate import run_second_brain_eod_debate
 from titan.research.strategy_grader import StrategyGrade, StrategyMetrics, grade_strategy
 
 _EXPECTED_METRICS_KEYS = frozenset(
@@ -213,6 +214,38 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Send concise summary via Telegram",
     )
+    parser.add_argument(
+        "--backend",
+        choices=("second-brain", "unavailable"),
+        default="second-brain",
+        help="Debate backend to run (default: second-brain)",
+    )
+    parser.add_argument(
+        "--vault",
+        default=None,
+        help="Override Second Brain vault directory path",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="Number of Second Brain debate rounds (default: 1)",
+    )
+    parser.add_argument(
+        "--workspace",
+        default="titan",
+        help="Second Brain workspace slug (default: titan)",
+    )
+    parser.add_argument(
+        "--brain-task-id",
+        default="",
+        help="Optional Second Brain task ID for deliberation room recording",
+    )
+    parser.add_argument(
+        "--no-brain-post",
+        action="store_true",
+        help="Skip posting summary note to Second Brain coordination log",
+    )
     args = parser.parse_args(argv)
 
     from alpaca.trading.client import TradingClient
@@ -230,12 +263,27 @@ def main(argv: list[str] | None = None) -> int:
 
     client = TradingClient(api_key, api_secret, paper=True)
     packet = collect_alpaca_eod_facts(args.day, client=client)
-    transcript = MultiModelDebateRunner(build_configured_seats()).run(packet)
     grades = (
         grade_strategies_from_file(args.metrics_json)
         if args.metrics_json is not None
         else []
     )
+    if args.backend == "second-brain":
+        raw_seats = os.environ.get("TITAN_DEBATE_SEATS", "")
+        parsed_seats = [s.strip() for s in raw_seats.split(",") if s.strip()]
+        seat_names = parsed_seats if parsed_seats else None
+        transcript = run_second_brain_eod_debate(
+            packet,
+            grades,
+            vault_path=args.vault,
+            seat_names=seat_names,
+            rounds=args.rounds,
+            workspace=args.workspace,
+            task_id=args.brain_task_id,
+            post_note=not args.no_brain_post,
+        )
+    else:
+        transcript = MultiModelDebateRunner(build_configured_seats()).run(packet)
     md_path, _ = write_eod_report(Path(args.out_dir), packet, transcript, grades)
     if args.send_telegram:
         from scripts import daily_telegram_report
