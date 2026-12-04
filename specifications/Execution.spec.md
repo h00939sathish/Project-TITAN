@@ -225,3 +225,33 @@ See `FAILURE_MATRIX.md`:
 - **Error taxonomy (fail closed):** `unknown_broker`, `unknown_data_provider`, `empty_instruments`, `provider_construction_failed`, `missing_credentials`. `--live-prices` adds `live_prices_uncovered` (no fresh bar for a symbol) and `live_prices_stale` (last bar older than the staleness budget); both abort the cycle instead of reusing cached prices.
 - **Metrics:** `execution.feed_recovery_attempts` and `execution.compliance_policy_rejections{reason}` are emitted by the owning runner; they are process-local until export/scrape is wired.
 - **Rollback:** revert the factory/protocol and `--live-prices` changes; legacy `--mode` / `--tws` branches remain. Event store, certificates, revocation state, and risk state are not modified by this change.
+
+## TWS provider fail-closed (2026-12-04 remediation, Task 1)
+
+- **Contract:** a requested TWS (IBKR) provider that cannot be brought up fails closed
+  with the stable reason code `TWS_PROVIDER_UNAVAILABLE`; it never degrades to
+  `SimulatedAdapter`, `AlpacaAdapter`, or `_synthetic_prices()`. In
+  `scripts/paper_session.py`, `_build_adapter(mode, use_tws=True)` now delegates to
+  `_connect_broker_adapter("tws")` and returns only a live `IBKRPaperAdapter` or raises.
+  `_build_adapter(mode, use_tws=False)` is unchanged so `scripts/init_session.py`
+  (`_build_adapter(args.mode, use_tws=False)`) keeps its simulation/Alpaca behavior.
+- **Detection:** `_connect_broker_adapter("tws")` constructs `IBKRPaperAdapter()` and
+  calls `authenticate()`; any constructor/auth error other than an `AdapterError` is
+  re-raised as `AdapterError("TWS_PROVIDER_UNAVAILABLE: {exc}", "connection")` with the
+  original error preserved on `__cause__`, and `heartbeat().connected == False` raises
+  `AdapterError("TWS_PROVIDER_UNAVAILABLE: IBKR adapter heartbeat failed", "connection")`.
+  For the non-intraday daily-data path, after `feed = TWSDataFeed()` the runner checks
+  `_tws_data_feed_connected(feed)` (`feed._client.serverVersion() is not None`); an
+  unconnected feed is treated as the same `TWS_PROVIDER_UNAVAILABLE` condition.
+- **Halt posture:** because `build_execution_providers(...)` calls the adapter factory
+  before any engine exists, `main()` catches the raised `AdapterError`, prints
+  `FATAL: … TWS_PROVIDER_UNAVAILABLE`, and exits non-zero without constructing
+  `PaperTradingEngine`; the disconnected-`TWSDataFeed` check exits before the engine too.
+  A `StrategyRunner` built in the TWS posture (`tws=(provider_config.broker == "tws")`)
+  halts with a `TWS_PROVIDER_UNAVAILABLE` `FATAL` on an empty `fetch_to_approved()` or a
+  rejected/missing approved data file, rather than synthesizing prices.
+- **Rollback:** revert the `scripts/paper_session.py` TWS branches and this section. No
+  event store, certificate, revocation, or risk-state data is touched; live/broker-paper
+  automation remains disarmed and no adapter call is introduced.
+- **Verification:** `pytest tests/operations/test_paper_session_provider_fail_closed.py`;
+  evidence in `knowledge/certifications/2026-12-04-task1-tws-fail-closed.md`.

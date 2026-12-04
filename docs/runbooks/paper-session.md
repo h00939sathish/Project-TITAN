@@ -11,6 +11,23 @@
 
 ## Starting a session
 
+`scripts/paper_session.py` runs in one of three provider postures. The posture is
+chosen by the flags below and determines what happens if the requested provider
+cannot be reached:
+
+- **SIMULATION** (`--mode simulation`, default): `SimulatedAdapter` with synthetic or
+  approved static data. No broker contact; a soft fallback to synthetic prices is
+  allowed by design.
+- **BROKER_PAPER** (`--mode broker-paper`, resolves to Alpaca): a real Alpaca paper
+  account via `create_broker_paper_adapter()`. Fails closed (non-zero exit) on auth or
+  credential failure; never drops to simulation.
+- **TWS_PAPER** (`--tws` / `--broker tws`, resolves to IBKR): a real IBKR paper account
+  via `IBKRPaperAdapter`. **Fails closed with `TWS_PROVIDER_UNAVAILABLE`** and exits
+  non-zero if the adapter constructor, `authenticate()`, or `heartbeat()` cannot bring
+  up a live session, or if the non-intraday `TWSDataFeed` handshake never completes
+  (`serverVersion()` stays `None`). It never falls back to `SimulatedAdapter`,
+  `AlpacaAdapter`, or synthetic prices.
+
 ### Simulated (no broker)
 
 ```bash
@@ -22,6 +39,11 @@ python scripts/paper_session.py
 ```bash
 python scripts/paper_session.py --tws
 ```
+
+TWS_PAPER fails closed: if TWS/IB Gateway is down, on the wrong port, or the IBKR
+session cannot authenticate, the run logs `FATAL: … TWS_PROVIDER_UNAVAILABLE` and
+exits non-zero before any engine is built. No `SimulatedAdapter`, `AlpacaAdapter`, or
+`_synthetic_prices()` fallback is attempted. Restore the TWS connection and re-run.
 
 ### Alpaca paper (realtime IEX streaming)
 
@@ -146,7 +168,11 @@ path that calls the compliance gate.
 
 An unknown broker/provider, an empty instrument list for a realtime provider,
 or a construction failure stops the run before an engine exists. There is no
-silent fallback from a realtime feed to static data.
+silent fallback from a realtime feed to static data. A TWS (IBKR) provider that
+cannot be brought up raises the stable `TWS_PROVIDER_UNAVAILABLE` reason code and
+halts; under the TWS posture `StrategyRunner` also refuses to synthesize prices when a
+live fetch or approved data file returns nothing. See `specifications/Execution.spec.md`
+and `knowledge/certifications/2026-12-04-task1-tws-fail-closed.md`.
 
 `scripts/run_live_paper_session.py --live-prices` is an opt-in IEX refresh of
 the current valuation prices only. Cached bar history and the verified PIT

@@ -102,10 +102,12 @@ class StrategyRunner:
         max_stale_days: int = 2,
         live_feed: object = None,
         intraday: bool = False,
+        tws: bool = False,
     ) -> None:
         self.instruments = instruments
         self.mode = mode
         self._intraday = intraday
+        self._tws = tws
         self._index: dict[str, int] = {i: 0 for i in instruments}
         self._prices: dict[str, list[float]] = {i: [] for i in instruments}
         self._bar_dates: dict[str, list[str]] = {i: [] for i in instruments}
@@ -143,6 +145,13 @@ class StrategyRunner:
         for instr in self.instruments:
             bars = self._live_feed.fetch_to_approved(instr)
             if not bars:
+                if self._tws:
+                    print(
+                        f"FATAL: TWS_PROVIDER_UNAVAILABLE: no bars from TWS for {instr}; "
+                        f"refusing synthetic fallback",
+                        flush=True,
+                    )
+                    sys.exit(1)
                 prices = _synthetic_prices(instr)
                 self._prices[instr] = prices
                 self._bar_dates[instr] = [
@@ -168,7 +177,7 @@ class StrategyRunner:
         except DataSourceError as e:
             msg = f"FATAL: approved data source rejected: {e}"
             print(msg, flush=True)
-            if self.mode in ("paper-preflight", "broker-paper"):
+            if self.mode in ("paper-preflight", "broker-paper") or self._tws:
                 sys.exit(1)
             print(f"Falling back to synthetic prices for {self.instruments}", flush=True)
             for instr in self.instruments:
@@ -179,7 +188,7 @@ class StrategyRunner:
         if missing:
             msg = f"FATAL: instruments missing from approved data: {missing}"
             print(msg, flush=True)
-            if self.mode in ("paper-preflight", "broker-paper"):
+            if self.mode in ("paper-preflight", "broker-paper") or self._tws:
                 sys.exit(1)
             print("Falling back to synthetic prices", flush=True)
             for instr in self.instruments:
@@ -320,22 +329,12 @@ def _symbol(state: str) -> str:
 def _build_adapter(mode: str, use_tws: bool = False) -> SimulatedAdapter | AlpacaAdapter:
     """Return the adapter for the given mode.
 
-    If use_tws is True → IBKRPaperAdapter
+    If use_tws is True → IBKRPaperAdapter (fails closed on any TWS error)
     elif mode == "broker-paper" → AlpacaAdapter
     else → SimulatedAdapter
     """
     if use_tws:
-        try:
-            from titan.execution.ibkr_adapter import IBKRPaperAdapter
-            adapter = IBKRPaperAdapter()
-            adapter.authenticate()
-            health = adapter.heartbeat()
-            if health.connected:
-                print("tws: IBKR paper adapter connected", flush=True)
-                return adapter
-            print("tws: IBKR adapter heartbeat failed, falling back to SimulatedAdapter", flush=True)
-        except Exception as e:
-            print(f"tws: IBKR adapter failed ({e}), using SimulatedAdapter", flush=True)
+        return _connect_broker_adapter("tws")
 
     if mode == "broker-paper":
         try:
@@ -364,14 +363,34 @@ def _connect_broker_adapter(broker: str) -> SimulatedAdapter | AlpacaAdapter:
     if broker == "tws":
         from titan.execution.ibkr_adapter import IBKRPaperAdapter
 
-        adapter = IBKRPaperAdapter()
-        adapter.authenticate()
+        try:
+            adapter = IBKRPaperAdapter()
+            adapter.authenticate()
+        except AdapterError:
+            raise
+        except Exception as exc:
+            raise AdapterError(
+                f"TWS_PROVIDER_UNAVAILABLE: {exc}", "connection"
+            ) from exc
         health = adapter.heartbeat()
         if not health.connected:
-            raise AdapterError("IBKR adapter heartbeat failed", "connection")
+            raise AdapterError(
+                "TWS_PROVIDER_UNAVAILABLE: IBKR adapter heartbeat failed", "connection"
+            )
         print("tws: IBKR paper adapter connected", flush=True)
         return adapter
     raise ValueError(f"Unknown broker: {broker!r}")
+
+
+def _tws_data_feed_connected(feed: object) -> bool:
+    """True when a non-intraday TWSDataFeed completed its TWS handshake."""
+    client = getattr(feed, "_client", None)
+    if client is None:
+        return False
+    try:
+        return client.serverVersion() is not None
+    except Exception:
+        return False
 
 
 def _connect_realtime_feed(
@@ -854,6 +873,16 @@ def main() -> None:
     if feed is None and provider_config.broker == "tws" and not use_realtime_feed:
         from titan.data.tws_feed import TWSDataFeed
         feed = TWSDataFeed()
+        if not _tws_data_feed_connected(feed):
+            msg = (
+                "TWS_PROVIDER_UNAVAILABLE: TWS daily data feed failed to connect "
+                "(serverVersion is None); refusing synthetic fallback"
+            )
+            print(f"FATAL: {msg}", flush=True)
+            logger.error("phase_j", msg)
+            if log_handler:
+                log_handler.close()
+            sys.exit(1)
         print(f"TWS data feed connected for {instruments}", flush=True)
     elif feed is None and args.live_data and (
         provider_config.broker == "alpaca" or args.mode == "paper-preflight"
@@ -898,6 +927,7 @@ def main() -> None:
         max_stale_days=args.max_stale_days,
         live_feed=feed,
         intraday=use_realtime_feed,
+        tws=(provider_config.broker == "tws"),
     )
 
     bridge_state_file = Path(args.state_path).with_suffix(".bridge_state")
