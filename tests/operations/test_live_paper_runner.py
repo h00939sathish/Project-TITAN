@@ -1286,3 +1286,81 @@ def test_dry_run_with_live_prices_stays_non_executable(
     assert summary.orders_dispatched == 0
     assert summary.dispatched_orders == ()
     assert len(summary.planned_orders) > 0
+
+
+# --- ADR-045 remediation Task 3: provider construction is centralized -------
+
+
+def test_dry_run_never_builds_providers_via_factory(
+    patched_runner, monkeypatch, fake_engines
+):
+    """Dry-run is non-executable: it must not even reach the provider factory.
+
+    A dry run must never construct a broker adapter or engine, so routing it
+    through ``build_execution_providers`` at all would be a capital-authority
+    leak. The factory is present on the module (Task 3) but stays untouched.
+    """
+
+    def _boom(**kwargs):
+        raise AssertionError("dry-run must not call build_execution_providers")
+
+    monkeypatch.setattr(runner, "build_execution_providers", _boom)
+
+    summary = runner.run_live_paper_rebalance(dry_run=True)
+    assert fake_engines == []
+    assert summary.orders_dispatched == 0
+
+    feed = _FakeIexFeed({sym: [_iex_bar(123.0)] for sym in SYMBOLS})
+    monkeypatch.setattr(runner, "AlpacaDataFeed", lambda **kwargs: feed)
+    summary2 = runner.run_live_paper_rebalance(dry_run=True, live_prices=True)
+    assert fake_engines == []
+    assert summary2.orders_dispatched == 0
+
+
+def test_paper_mode_routes_adapter_and_compliance_gate_through_factory(
+    patched_runner, fake_engines, monkeypatch
+):
+    """Non-dry paper mode builds its adapter only via the factory and forwards the
+    resolved compliance policy into the orchestrator (single construction point)."""
+    from titan.execution.provider_factory import ResolvedProviderConfig
+    from titan.risk.alpaca_compliance import AlpacaComplianceGate
+
+    policy = AlpacaComplianceGate()
+    sentinel_adapter = RecordingAdapter()
+    seam_calls: list[tuple] = []
+    calls: list[dict] = []
+
+    def _spy_build(**kwargs):
+        calls.append(kwargs)
+        built = kwargs["adapter_factory"]("alpaca")
+        cfg = ResolvedProviderConfig(
+            broker="alpaca", data_provider="replay", instruments=(), bar_size="5 mins"
+        )
+        return built, None, policy, cfg
+
+    monkeypatch.setattr(runner, "build_execution_providers", _spy_build)
+
+    captured: dict = {}
+    real_orchestrator = runner.DailyRebalanceOrchestrator
+
+    class _RecordingOrchestrator(real_orchestrator):
+        def __init__(self, *args, compliance_gate=None, **kwargs):
+            captured["gate"] = compliance_gate
+            super().__init__(*args, compliance_gate=compliance_gate, **kwargs)
+
+    monkeypatch.setattr(runner, "DailyRebalanceOrchestrator", _RecordingOrchestrator)
+
+    def _seam(api_key, secret_key):
+        seam_calls.append((api_key, secret_key))
+        return sentinel_adapter
+
+    runner.run_live_paper_rebalance(dry_run=False, adapter_factory=_seam)
+
+    assert len(calls) == 1
+    assert calls[0]["broker"] == "alpaca"
+    assert calls[0].get("data_provider") == "replay"
+    assert calls[0].get("feed_factory") is None
+    # The 2-arg test seam is preserved: it is invoked from inside the factory.
+    assert seam_calls == [("test-key", "test-secret")]
+    assert fake_engines[-1].adapter is sentinel_adapter
+    assert captured["gate"] is policy

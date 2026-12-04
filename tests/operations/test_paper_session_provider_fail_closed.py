@@ -65,7 +65,9 @@ def test_build_adapter_simulation_with_tws_heartbeat_fail_raises_fail_closed(mon
         "titan.execution.ibkr_adapter.IBKRPaperAdapter",
         _fake_ibkr(connected=False),
     )
-    monkeypatch.setattr(paper_session, "SimulatedAdapter", _spy("sim", store))
+    monkeypatch.setattr(
+        "titan.execution.provider_factory.SimulatedAdapter", _spy("sim", store)
+    )
 
     with pytest.raises(AdapterError) as excinfo:
         paper_session._build_adapter("simulation", use_tws=True)
@@ -81,7 +83,9 @@ def test_build_adapter_simulation_with_tws_error_preserves_cause(monkeypatch, tr
     original = ConnectionError("tws socket refused")
     kwargs = {"ctor_exc": original} if trigger == "ctor" else {"auth_exc": original}
     monkeypatch.setattr("titan.execution.ibkr_adapter.IBKRPaperAdapter", _fake_ibkr(**kwargs))
-    monkeypatch.setattr(paper_session, "SimulatedAdapter", _spy("sim", store))
+    monkeypatch.setattr(
+        "titan.execution.provider_factory.SimulatedAdapter", _spy("sim", store)
+    )
 
     with pytest.raises(AdapterError) as excinfo:
         paper_session._build_adapter("simulation", use_tws=True)
@@ -98,10 +102,11 @@ def test_build_adapter_broker_paper_with_tws_never_falls_back_to_alpaca_or_sim(m
         "titan.execution.ibkr_adapter.IBKRPaperAdapter",
         _fake_ibkr(connected=False),
     )
-    monkeypatch.setattr(paper_session, "SimulatedAdapter", _spy("sim", store))
     monkeypatch.setattr(
-        paper_session,
-        "create_broker_paper_adapter",
+        "titan.execution.provider_factory.SimulatedAdapter", _spy("sim", store)
+    )
+    monkeypatch.setattr(
+        "titan.execution.provider_factory.create_broker_paper_adapter",
         lambda *a, **k: store.__setitem__("alpaca", store.get("alpaca", 0) + 1),
     )
 
@@ -127,7 +132,9 @@ def test_main_exits_nonzero_on_tws_failure_without_fallback(monkeypatch, tmp_pat
         "titan.execution.ibkr_adapter.IBKRPaperAdapter",
         _fake_ibkr(connected=False),
     )
-    monkeypatch.setattr(paper_session, "SimulatedAdapter", _spy("sim", store))
+    monkeypatch.setattr(
+        "titan.execution.provider_factory.SimulatedAdapter", _spy("sim", store)
+    )
     monkeypatch.setattr(paper_session, "PaperTradingEngine", _spy("engine", store))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", argv)
@@ -165,13 +172,18 @@ def test_strategy_runner_tws_fails_closed_on_empty_live_fetch(monkeypatch):
 
 
 def test_build_adapter_simulation_without_tws_still_returns_simulated(monkeypatch):
-    """(f) regression guard: explicit non-TWS simulation keeps SimulatedAdapter."""
+    """(f) regression guard: explicit non-TWS simulation keeps SimulatedAdapter.
+
+    Task 3 moves construction into ``build_execution_providers``, so the seam to
+    patch is the factory's ``SimulatedAdapter`` — the guarantee (a plain
+    simulation still yields a simulated adapter, never a broker) is unchanged.
+    """
 
     class _Sim:
         def heartbeat(self):
             return SimpleNamespace(connected=True)
 
-    monkeypatch.setattr(paper_session, "SimulatedAdapter", _Sim)
+    monkeypatch.setattr("titan.execution.provider_factory.SimulatedAdapter", _Sim)
 
     adapter = paper_session._build_adapter("simulation", use_tws=False)
 
@@ -184,7 +196,9 @@ def test_main_exits_on_disconnected_nonintraday_tws_data_feed(monkeypatch, tmp_p
     monkeypatch.setattr(
         "titan.execution.ibkr_adapter.IBKRPaperAdapter", _fake_ibkr(connected=True)
     )
-    monkeypatch.setattr(paper_session, "SimulatedAdapter", _spy("sim", store))
+    monkeypatch.setattr(
+        "titan.execution.provider_factory.SimulatedAdapter", _spy("sim", store)
+    )
     monkeypatch.setattr(paper_session, "PaperTradingEngine", _spy("engine", store))
 
     class _DisconnectedFeed:
@@ -216,7 +230,9 @@ def test_build_adapter_auth_adaptererror_still_normalized(monkeypatch):
     monkeypatch.setattr(
         "titan.execution.ibkr_adapter.IBKRPaperAdapter", _fake_ibkr(auth_exc=original)
     )
-    monkeypatch.setattr(paper_session, "SimulatedAdapter", _spy("sim", store))
+    monkeypatch.setattr(
+        "titan.execution.provider_factory.SimulatedAdapter", _spy("sim", store)
+    )
 
     with pytest.raises(AdapterError) as excinfo:
         paper_session._build_adapter("simulation", use_tws=True)

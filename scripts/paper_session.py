@@ -46,14 +46,10 @@ from titan._core import (
     TradeIntent,
 )
 from titan.execution import (
-    AdapterError,
-    AlpacaAdapter,
     PaperConfig,
     PaperTradingEngine,
     SimFillQuality,
-    SimulatedAdapter,
 )
-from titan.execution.alpaca_adapter import create_broker_paper_adapter
 from titan.execution.provider_factory import (
     _resolve_broker,
     _resolve_data_provider,
@@ -326,58 +322,20 @@ def _symbol(state: str) -> str:
     return symbols.get(state, "[?]")
 
 
-def _build_adapter(mode: str, use_tws: bool = False) -> SimulatedAdapter | AlpacaAdapter:
-    """Return the adapter for the given mode.
+def _build_adapter(mode: str, use_tws: bool = False) -> object:
+    """Return the adapter for a legacy CLI ``--mode`` / ``--tws`` selection.
 
-    If use_tws is True → IBKRPaperAdapter (fails closed on any TWS error)
-    elif mode == "broker-paper" → AlpacaAdapter
-    else → SimulatedAdapter
+    Thin compatibility wrapper only: provider construction is centralized in
+    :func:`build_execution_providers`, which is fail-closed. A TWS adapter that
+    cannot authenticate or heartbeat raises ``TWS_PROVIDER_UNAVAILABLE`` from the
+    factory and never falls back to ``SimulatedAdapter`` / ``AlpacaAdapter`` or
+    synthetic prices.
     """
+    kwargs: dict = {"mode": mode, "data_provider": "replay", "feed_factory": None}
     if use_tws:
-        return _connect_broker_adapter("tws")
-
-    if mode == "broker-paper":
-        try:
-            adapter = create_broker_paper_adapter()
-        except AdapterError as e:
-            print(f"FATAL: {e}", flush=True)
-            sys.exit(1)
-        print(f"broker-paper: Alpaca paper account at {adapter._base_url}", flush=True)
-        return adapter
-
-    return SimulatedAdapter()
-
-
-def _connect_broker_adapter(broker: str) -> SimulatedAdapter | AlpacaAdapter:
-    """Build and authenticate/heartbeat the broker adapter for *broker*."""
-    if broker == "simulated":
-        return SimulatedAdapter()
-    if broker == "alpaca":
-        try:
-            adapter = create_broker_paper_adapter()
-        except AdapterError as e:
-            print(f"FATAL: {e}", flush=True)
-            sys.exit(1)
-        print(f"broker-paper: Alpaca paper account at {adapter._base_url}", flush=True)
-        return adapter
-    if broker == "tws":
-        from titan.execution.ibkr_adapter import IBKRPaperAdapter
-
-        try:
-            adapter = IBKRPaperAdapter()
-            adapter.authenticate()
-        except Exception as exc:
-            raise AdapterError(
-                f"TWS_PROVIDER_UNAVAILABLE: {exc}", "connection"
-            ) from exc
-        health = adapter.heartbeat()
-        if not health.connected:
-            raise AdapterError(
-                "TWS_PROVIDER_UNAVAILABLE: IBKR adapter heartbeat failed", "connection"
-            )
-        print("tws: IBKR paper adapter connected", flush=True)
-        return adapter
-    raise ValueError(f"Unknown broker: {broker!r}")
+        kwargs["broker"] = "tws"
+    adapter, _, _, _ = build_execution_providers(**kwargs)
+    return adapter
 
 
 def _tws_data_feed_connected(feed: object) -> bool:
@@ -427,6 +385,8 @@ def _parse_etb_symbols(raw: str | None) -> frozenset[str] | None:
 
 def _compliance_reason_tag(reason: str) -> str:
     low = reason.lower()
+    if "order price" in low:
+        return "missing_price"
     if "pdt" in low or "buffer" in low:
         return "pdt_restricted"
     if "long-only" in low:
@@ -480,10 +440,20 @@ def evaluate_alpaca_entry_compliance(
         return False, f"REJECTED: unsupported order side {side_upper!r}", True
 
     symbol = str(intent.instrument_id).strip().upper()
+    raw_price = str(intent.price).strip() if intent.price is not None else ""
     try:
-        price_dec = Decimal(str(intent.price)) if intent.price else Decimal("0")
+        price_dec = Decimal(raw_price) if raw_price else None
     except (InvalidOperation, ValueError):
-        price_dec = Decimal("0")
+        price_dec = None
+    if price_dec is None or not price_dec.is_finite() or price_dec <= 0:
+        # A silently zero notional would leave the PDT / notional checks inert, so
+        # an opening entry with an unmeasurable price must fail closed. Exits are
+        # already short-circuited above and remain allowed without a price.
+        return (
+            False,
+            "REJECTED: missing or invalid order price for compliance check",
+            True,
+        )
     notional_usd = price_dec * Decimal(max(shares, 0))
     is_etb = None if etb_set is None else (symbol in etb_set)
 
@@ -858,7 +828,6 @@ def main() -> None:
             instruments=instruments,
             bar_size=args.bar_size,
             data_feed=args.data_feed,
-            adapter_factory=_connect_broker_adapter,
             feed_factory=_select_feed,
         )
     except Exception as exc:
@@ -867,6 +836,15 @@ def main() -> None:
         if log_handler:
             log_handler.close()
         sys.exit(1)
+
+    if provider_config.broker == "alpaca":
+        print(
+            f"broker-paper: Alpaca paper account at "
+            f"{getattr(adapter, '_base_url', 'unknown')}",
+            flush=True,
+        )
+    elif provider_config.broker == "tws":
+        print("tws: IBKR paper adapter connected", flush=True)
 
     if feed is None and provider_config.broker == "tws" and not use_realtime_feed:
         from titan.data.tws_feed import TWSDataFeed

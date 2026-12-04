@@ -50,10 +50,10 @@ broker directly.
 
 | Script | Classification | Evidence |
 |---|---|---|
-| `paper_session.py` | canonical engine path | builds adapter + `PaperTradingEngine` via `_build_adapter`/`_connect_broker_adapter`; TWS/broker provider failure now fails closed with `TWS_PROVIDER_UNAVAILABLE` (Task 1: `d3a6f11` P2B baseline + `72e184f`/`1fe54f9`) — no silent `SimulatedAdapter`/`AlpacaAdapter`/synthetic-price fallback. Covered by `tests/operations/test_paper_session_provider_fail_closed.py`. |
-| `init_session.py` | canonical engine path | imports `_build_adapter` from `paper_session` |
-| `papertrade.py` | canonical engine path (disarmed) | `AlpacaAdapter` (72) + engine (78); `submit_intent` (144, 166) rejects unsigned `certificate_ref="backtest-cert"` |
-| `run_live_paper_session.py` | canonical engine path | `PaperTradingEngine` (535); ADR-042 preflight before adapter construction |
+| `paper_session.py` | canonical engine path | builds its adapter only through `build_execution_providers(...)`; after Task 3 `_build_adapter` is a thin wrapper delegating to the factory and the former `_connect_broker_adapter` (and the inline `SimulatedAdapter`/`AlpacaAdapter`/`create_broker_paper_adapter` imports) are gone — the runner constructs no adapter directly. TWS/broker provider failure fails closed with `TWS_PROVIDER_UNAVAILABLE` (now enforced in the factory default branch), with no silent `SimulatedAdapter`/`AlpacaAdapter`/synthetic-price fallback, and `evaluate_alpaca_entry_compliance` fails closed on a missing/invalid entry price. Covered by `tests/operations/test_paper_session_provider_fail_closed.py` and `tests/operations/test_provider_gateway.py`. |
+| `init_session.py` | canonical engine path | after Task 3 no longer imports `_build_adapter`; calls `build_execution_providers(mode=..., data_provider="replay", feed_factory=None)` directly (fresh-store fail-closed checks unchanged) |
+| `papertrade.py` | canonical engine path (disarmed) | after Task 3 builds its Alpaca adapter through `build_execution_providers(...)` via an `adapter_factory` seam (the `AlpacaAdapter(...)` literal lives only inside that seam) and keeps `APCA_API_KEY_ID`/`APCA_API_SECRET_KEY` env validation; `submit_intent` rejects unsigned `certificate_ref="backtest-cert"` |
+| `run_live_paper_session.py` | canonical engine path | after Task 3 builds `(adapter, _, compliance_policy, _)` via `build_execution_providers(broker="alpaca", data_provider="replay", feed_factory=None, adapter_factory=...)` and passes `compliance_gate=compliance_policy` into `DailyRebalanceOrchestrator(...)`; `dry_run=True` never calls the factory (zero adapter, zero engine); ADR-042 preflight before adapter construction |
 | `backtest_smoke.py` | simulation-only | `BacktestAdapter`; no broker SDK |
 | `backtest_multitimeframe.py` | simulation-only | `BacktestAdapter`; no broker SDK |
 | `daily_telegram_report.py` | read-only broker query | constructs `IBKRPaperAdapter` (~111) for `positions`/`holdings` only |
@@ -92,3 +92,12 @@ same ids load and fire once a row is QUALIFIED, so the block is proven to be the
 - `pytest tests/architecture/ tests/execution/ tests/operations/test_paper_session_provider_fail_closed.py tests/operations/test_live_paper_runner.py tests/test_execution_integrity.py -q` → 142 passed.
 - `python scripts/check_adr_gate.py` → passed, 41 ADR files.
 - `git diff --check` → clean.
+
+## Verification observed (Task 3 closure — provider construction centralization)
+
+- `pytest tests/execution/test_provider_factory.py tests/operations/test_provider_gateway.py tests/operations/test_paper_session_provider_fail_closed.py tests/operations/test_live_paper_runner.py -q` → 97 passed (RED first: the TWS-auth, alias-routing, delegation-once, dry-run-never-calls-factory, adapter+compliance-gate-through-factory, and 11-case entry-price-fail-closed tests were observed failing, then GREEN).
+- Full set `pytest tests/execution/ tests/operations/test_provider_gateway.py tests/operations/test_paper_session_provider_fail_closed.py tests/operations/test_live_paper_runner.py tests/operations/test_schedule_rebalance.py tests/data/test_alpaca_realtime_feed.py tests/risk/test_alpaca_compliance.py tests/architecture/ tests/cli/ tests/test_execution_integrity.py -q` → 232 passed.
+- `build_execution_providers(...)` is now the only runner-facing broker/feed/policy construction point: the factory default TWS branch authenticates and heartbeat-checks before returning (fail-closed `TWS_PROVIDER_UNAVAILABLE`, `__cause__` preserved); `scripts/init_session.py` / `scripts/papertrade.py` / `scripts/run_live_paper_session.py` and `paper_session._build_adapter` all route through it; `evaluate_alpaca_entry_compliance` fails closed on a missing/invalid/non-finite/`<= 0` entry price (tag `missing_price`) while exits stay allowed.
+- `scripts/run_live_paper_session.py` manifest re-hash: per-file `sha256` → `4550e638b400793b3dc0fa945643847ac6af6deb2515dd212992a24fb752c930`, `package_digest` → `c08d018f94d0de2847527bcf7a84c777d0b6b9d362a96ebdcecea96b25d27cfd`; `resolve_daily_rebalance_package_digest()` returns `c08d018f…` (matches). `run_live_paper_session.py` and `daily-rebalance.v1.json` carry `attr/text eol=lf`.
+- `python scripts/check_adr_gate.py` → passed, 41 ADR files; **ADR-045 remains Status: Proposed** and no live/broker-paper automation is enabled.
+- `git diff --check` → clean (only informational CRLF→LF normalization notices from `.gitattributes`).

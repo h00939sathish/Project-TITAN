@@ -42,7 +42,8 @@ from titan._core import (
 from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
 from titan.data.alpaca_feed import AlpacaDataFeed
 from titan.data.equities_universe import EquitiesUniverseManifest, build_equities_universe
-from titan.execution import PaperConfig, PaperTradingEngine, create_broker_paper_adapter
+from titan.execution import PaperConfig, PaperTradingEngine
+from titan.execution.provider_factory import build_execution_providers
 from titan.operations._metrics_integration import (
     broker_truth_freshness_rejections,
     paper_runner_preflight_rejections,
@@ -501,10 +502,18 @@ def run_live_paper_rebalance(
 
     api_key = os.environ.get("APCA_API_KEY_ID", "")
     secret_key = os.environ.get("APCA_API_SECRET_KEY", "")
-    adapter = (
-        adapter_factory(api_key, secret_key)
-        if adapter_factory is not None
-        else create_broker_paper_adapter()
+    # Provider construction is centralized in build_execution_providers, which also
+    # resolves the Alpaca compliance policy. The 2-arg (api_key, secret_key) test
+    # seam is preserved by wrapping it behind the factory's 1-arg adapter_factory.
+    adapter, _, compliance_policy, _ = build_execution_providers(
+        broker="alpaca",
+        data_provider="replay",
+        feed_factory=None,
+        adapter_factory=(
+            (lambda _b: adapter_factory(api_key, secret_key))
+            if adapter_factory is not None
+            else None
+        ),
     )
 
     initial_gross = str(gross_exposure_override or Decimal("100000"))
@@ -601,6 +610,7 @@ def run_live_paper_rebalance(
             account_id=account_id,
             strategy_package_digest=package_digest,
             certificate_refs=certificate_refs,
+            compliance_gate=compliance_policy,
         )
         summary = orchestrator.execute_daily_cycle(
             prices_df=prices_df,

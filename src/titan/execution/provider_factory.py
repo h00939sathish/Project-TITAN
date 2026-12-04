@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
 from titan.data.alpaca_realtime_feed import AlpacaRealtimeFeed
+from titan.execution._broker_types import AdapterError
 from titan.execution.alpaca_adapter import create_broker_paper_adapter
 from titan.execution.simulated_adapter import SimulatedAdapter
 from titan.risk.alpaca_compliance import AlpacaComplianceGate
@@ -98,7 +99,19 @@ def build_execution_providers(
     else:
         from titan.execution.ibkr_adapter import IBKRPaperAdapter
 
-        adapter = IBKRPaperAdapter()
+        try:
+            adapter = IBKRPaperAdapter()
+            adapter.authenticate()
+            health = adapter.heartbeat()
+        except Exception as exc:
+            raise AdapterError(
+                f"TWS_PROVIDER_UNAVAILABLE: {exc}", "connection"
+            ) from exc
+        if not getattr(health, "connected", False):
+            raise AdapterError(
+                "TWS_PROVIDER_UNAVAILABLE: IBKR adapter heartbeat failed",
+                "connection",
+            )
 
     if resolved_provider == "replay":
         feed = None
