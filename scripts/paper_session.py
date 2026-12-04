@@ -26,6 +26,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 import time
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 _NY_TZ = ZoneInfo("America/New_York")
@@ -53,7 +54,7 @@ from titan.execution import (
 )
 from titan.execution.alpaca_adapter import create_broker_paper_adapter
 from titan.data.approved import load_approved, ApprovedDataSource, DataSourceError
-from titan.data.calendar import is_trading_day, next_trading_day, previous_trading_day
+from titan.data.calendar import is_early_close, is_trading_day, next_trading_day, previous_trading_day
 from titan.data.alpaca_feed import AlpacaDataFeed
 from titan.research.qualification import QualifiedStrategyPool
 from titan.research.shadow import ShadowRunner
@@ -349,7 +350,9 @@ def _merge_config(args, config: dict) -> None:
         "strategy_params": '{"fast":5,"slow":20}', "live_data": False,
         "tws": False, "dashboard": None,
         "intraday": False, "bar_size": "5 mins",
+        "data_feed": "iex",
         "order_type": "market", "limit_offset": 0.01,
+        "no_eod_debate": False,
     }
     for key, default in cli_defaults.items():
         cli_val = getattr(args, key, None)
@@ -361,16 +364,33 @@ def _merge_config(args, config: dict) -> None:
         setattr(args, key, cfg_val)
 
 
+def _tws_wall_clock_provider() -> SimpleNamespace:
+    """Build a market-clock snapshot from US equities calendar + UTC wall clock for TWS."""
+    now_utc = datetime.now(timezone.utc)
+    now_et = now_utc.astimezone(_NY_TZ)
+    et_date = now_et.date()
+    early = bool(is_early_close(et_date))
+    open_et = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+    close_et = now_et.replace(hour=13 if early else 16, minute=0, second=0, microsecond=0)
+    is_open = (
+        now_et.weekday() < 5
+        and bool(is_trading_day(et_date))
+        and (open_et <= now_et < close_et)
+    )
+    return SimpleNamespace(timestamp=now_utc, is_open=is_open, next_open=None)
+
+
 def _maybe_trigger_eod_debate(
     *,
     mode: str,
+    use_tws: bool = False,
     no_eod_debate: bool,
     now: datetime,
     eod_done_dates: set[date],
     logger: StructuredLogger,
 ) -> None:
-    """Trigger post-close EOD debate once per trading day when running broker-paper."""
-    if mode != "broker-paper" or no_eod_debate:
+    """Trigger post-close EOD report & debate once per trading day in live paper modes."""
+    if (mode != "broker-paper" and not use_tws) or no_eod_debate:
         return
     now_et = now.astimezone(_NY_TZ)
     et_date = now_et.date()
@@ -381,10 +401,30 @@ def _maybe_trigger_eod_debate(
     try:
         from scripts import schedule_alpaca_rebalance
 
-        eod_res = schedule_alpaca_rebalance.maybe_run_eod_debate_after_close(
-            dry_run=False,
-            strategy_id="broker-paper",
-        )
+        if mode == "broker-paper":
+            eod_res = schedule_alpaca_rebalance.maybe_run_eod_debate_after_close(
+                dry_run=False,
+                strategy_id="broker-paper",
+            )
+        else:
+            has_alpaca_keys = bool(
+                os.environ.get("APCA_API_KEY_ID", "").strip()
+                and os.environ.get("APCA_API_SECRET_KEY", "").strip()
+            )
+            if has_alpaca_keys:
+                eod_res = schedule_alpaca_rebalance.maybe_run_eod_debate_after_close(
+                    dry_run=False,
+                    strategy_id="tws-paper",
+                )
+            else:
+                eod_res = schedule_alpaca_rebalance.maybe_run_eod_debate_after_close(
+                    dry_run=False,
+                    strategy_id="tws-paper",
+                    clock_provider=_tws_wall_clock_provider,
+                    eod_debate_fn=lambda trading_date: schedule_alpaca_rebalance._default_eod_report_runner(
+                        trading_date, include_debate=False
+                    ),
+                )
         reason_code = getattr(eod_res, "reason_code", "")
         if getattr(eod_res, "executed", False):
             eod_done_dates.add(et_date)
@@ -484,12 +524,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--intraday", action="store_true",
-        help="Stream realtime intraday bars from TWS (reqHistoricalData keepUpToDate) and trade "
-             "completed bars during RTH only. Requires --tws.",
+        help="Stream realtime intraday bars (TWS keepUpToDate or Alpaca StockDataStream) and trade "
+             "completed bars during RTH only. Requires --tws or --mode broker-paper.",
     )
     parser.add_argument(
         "--bar-size", default="5 mins",
-        help="TWS bar size for --intraday mode (default: 5 mins)",
+        help="Bar size for --intraday mode (default: 5 mins)",
+    )
+    parser.add_argument(
+        "--data-feed", default="iex", choices=["iex", "sip"],
+        help="Alpaca market data feed for broker-paper --intraday (default: iex)",
     )
     parser.add_argument(
         "--enable-fx", action="store_true",
@@ -525,7 +569,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-eod-debate",
         action="store_true",
-        help="Disable automatic post-close EOD debate trigger in broker-paper mode",
+        help="Disable automatic post-close EOD report & debate trigger in live paper modes",
     )
     return parser
 
@@ -546,8 +590,8 @@ def main() -> None:
             print(f"Loaded config from {args.config}", flush=True)
 
 
-    if args.intraday and not args.tws:
-        print("FATAL: --intraday requires --tws (realtime bars come from TWS)", flush=True)
+    if args.intraday and not args.tws and args.mode != "broker-paper":
+        print("FATAL: --intraday requires --tws or --mode broker-paper", flush=True)
         sys.exit(1)
 
     instruments = [s.strip() for s in args.instruments.split(",") if s.strip()]
@@ -628,6 +672,17 @@ def main() -> None:
             from titan.data.tws_feed import TWSDataFeed
             feed = TWSDataFeed()
             print(f"TWS data feed connected for {instruments}", flush=True)
+    elif args.mode == "broker-paper" and args.intraday:
+        from titan.data.alpaca_realtime_feed import AlpacaRealtimeFeed
+        feed = AlpacaRealtimeFeed(
+            instruments,
+            bar_size=args.bar_size,
+            data_feed=args.data_feed,
+        )
+        print(
+            f"Alpaca realtime feed connected ({args.bar_size}, feed={args.data_feed}) for {instruments}",
+            flush=True,
+        )
     elif args.live_data and args.mode in ("broker-paper", "paper-preflight"):
         feed = AlpacaDataFeed(paper=(args.mode == "broker-paper"))
         for instr in instruments:
@@ -639,9 +694,9 @@ def main() -> None:
         feed = None
 
     # ADR-019: the release gate verifies control health via a data-feed-owned
-    # FeedHealthSnapshot. Only the TWS realtime feed satisfies the contract;
-    # anything else (TWSDataFeed, AlpacaDataFeed, None) fails closed on release.
-    if args.tws and args.intraday:
+    # FeedHealthSnapshot. Realtime intraday feeds (TWSRealtimeFeed / AlpacaRealtimeFeed)
+    # satisfy the contract; non-realtime feeds fail closed on release.
+    if args.intraday and feed is not None:
         from titan.data.feed_health import FeedHealthSnapshot
         snapshot = FeedHealthSnapshot(
             feed,
@@ -720,6 +775,7 @@ def main() -> None:
             lot_sizes=lot_sizes,
             order_type=args.order_type,
             limit_offset=args.limit_offset,
+            certificate_ref=os.environ.get("TITAN_EXEC_CERT_REF") or "dummy_cert_for_paper_session",
         )
 
     # Restore bridge state (engine state restored from EventStore on start)
@@ -894,7 +950,7 @@ def main() -> None:
         # no new completed bars. Reconnect + resubscribe, verify bars advance, and
         # stay FAIL-CLOSED (no intents) until the feed is fresh again.
         feed_ok = True
-        if feed:
+        if feed and args.intraday:
             stale_after_s = max(30.0, float(bar_seconds * 2))
             if feed.needs_recovery() or not feed.is_healthy(stale_after_s=stale_after_s):
                 print("[feed] unhealthy — attempting reconnect/resubscribe", flush=True)
@@ -974,7 +1030,12 @@ def main() -> None:
             # Fail-closed: never emit an intent while the feed is unhealthy/stalled.
             if not feed_ok:
                 continue
-            result = engine.submit_intent(intent)
+            try:
+                result = engine.submit_intent(intent)
+            except Exception as exc:
+                logger.warning("strategy", f"Intent submission failed for {instr}: {exc}")
+                print(f"WARNING: Intent rejected for {instr}: {exc}", flush=True)
+                continue
             if result.accepted:
                 logger.info("strategy", f"Intent accepted for {instr}: {result.broker_order_id}")
                 # Admission semantics: only accepted intents update bridge
@@ -985,9 +1046,10 @@ def main() -> None:
             else:
                 logger.warning("strategy", f"Intent rejected for {instr}: {result.rejection_reason}")
 
-        if args.mode == "broker-paper" and not args.no_eod_debate:
+        if (args.mode == "broker-paper" or args.tws) and not args.no_eod_debate:
             _maybe_trigger_eod_debate(
                 mode=args.mode,
+                use_tws=args.tws,
                 no_eod_debate=args.no_eod_debate,
                 now=now,
                 eod_done_dates=eod_done_dates,
@@ -1073,6 +1135,11 @@ def main() -> None:
         )
 
     logger.info("phase_j", "Session stopping")
+    if feed is not None and hasattr(feed, "disconnect"):
+        try:
+            feed.disconnect()
+        except Exception:
+            pass
     engine.stop()
 
     # Persist bridge state separately (engine state is in EventStore)

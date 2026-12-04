@@ -43,8 +43,9 @@ Prevent `scripts/schedule_alpaca_rebalance.py` from invoking the rebalance runne
 ## Commands
 
 - `run_scheduler_cycle(...) -> SchedulerCycleResult`: evaluates clock + calendar + duplicate cycle state for one step; sleeps at most one interval if waiting; **re-fetches and re-validates clock immediately after any wait** before triggering `rebalance_fn`; records durable completion/in-flight state cleanly on non-ambiguous skip/success.
-- `wait_and_execute_rebalance(...)`: CLI daemon loop calling `run_scheduler_cycle` up to `max_cycles` (unbounded in daemon mode). When `dry_run=False` and `enable_eod_debate=True`, each tick also calls `maybe_run_eod_debate_after_close(...)` so live paper sessions automatically run `scripts.run_eod_debate.main([trading_date, "--send-telegram"])` once per trading date after close (`16:05 ET` regular / `13:05 ET` early close, configurable via `eod_delay_minutes`) under a distinct `{strategy_id}:eod-debate` ledger key, recording failures as `halted_on_error` without interrupting the daemon.
+- `wait_and_execute_rebalance(...)`: CLI daemon loop calling `run_scheduler_cycle` up to `max_cycles` (unbounded in daemon mode). When `dry_run=False` and `enable_eod_debate=True`, each tick also calls `maybe_run_eod_debate_after_close(...)` so live paper sessions automatically run the full EOD report pipeline (`scripts/daily_telegram_report.py` `--label EOD` subprocess + `scripts.run_eod_debate.main([trading_date, "--send-telegram"])`, matching `scripts/run_eod_report.sh`) once per trading date after close (`16:05 ET` regular / `13:05 ET` early close, configurable via `eod_delay_minutes`) under a distinct `{strategy_id}:eod-debate` ledger key, recording failures as `halted_on_error` without interrupting the daemon.
 - `maybe_run_eod_debate_after_close(...) -> EodDebateResult`: post-close advisory trigger gated by `dry_run=False`, `enable_eod_debate=True`, clock freshness, trading calendar, market close (`is_open=False` and `now_et >= close_et + eod_delay_minutes`), and atomic ledger cycle-key idempotency (`run_scheduler_cycle` contracts remain unchanged).
+- `scripts/run_eod_report.sh` / `scripts/eod_report_watcher.py`: supports immediate execution (`[YYYY-MM-DD]`), `--if-live`, `--wait`, and `--watch` modes that detect active live paper sessions (`schedule_alpaca_rebalance.py --live`, `run_live_paper_session.py --live`, `paper_session.py --mode broker-paper` or `--tws`) and trigger once per US trading date after market close (`close_et + delay_minutes`), sharing ledger idempotency in `.titan_scheduler_state.json`.
 
 ## Events
 
@@ -77,6 +78,7 @@ Strict invariants:
 - `scripts/schedule_alpaca_rebalance.py`
 - `scripts/run_live_paper_session.py` (`run_live_paper_rebalance`)
 - `scripts/run_eod_debate.py` (optional post-close advisory hook when `dry_run=False`)
+- `scripts/daily_telegram_report.py` & `scripts/run_eod_report.sh` / `scripts/eod_report_watcher.py` (post-close EOD paper & debate report)
 - `src/titan/data/calendar.py` (`is_trading_day`, `is_early_close`, `next_trading_day`)
 - `src/titan/operations/_metrics_integration.py`
 

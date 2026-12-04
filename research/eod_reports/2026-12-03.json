@@ -1,0 +1,35 @@
+{
+  "debate": {
+    "missing_seats": [
+      "agy",
+      "gemini",
+      "opencode",
+      "claude",
+      "crush",
+      "freebuff",
+      "hermes"
+    ],
+    "opinions": [
+      {
+        "critique": "VERDICT: ADVISORY\n\nCRITIQUE: The supplied snapshot reports no fills, positions, shadow trades, or strategy grades. Equity equals cash at $101,283.05, with day P&L of $0.00; there is no reported open exposure. With no fills, execution friction cannot be assessed. Strategy performance also cannot be graded without per-strategy observation days, trade count, net Sharpe, drawdown, and slippage data (`strategy_grader.py:25-43, 83-110`). No opposing position has been offered; the main objection is the absence of those observations.\n\nNEXT_HYPOTHESIS: (none) \u00e2\u20ac\u201d today\u00e2\u20ac\u2122s empty trading record supports no new falsifiable hypothesis. Any future proposal should be preregistered with explicit gates and belong to an eligible research class (`PIVOT_DECISION.md:19-28`).",
+        "next_hypothesis_idea": "(none) \u00e2\u20ac\u201d today\u00e2\u20ac\u2122s empty trading record supports no new falsifiable hypothesis. Any future proposal should be preregistered with explicit gates and belong to an eligible research class (`PIVOT_DECISION.md:19-28`).",
+        "seat_id": "codex",
+        "verdict": "ADVISORY"
+      }
+    ],
+    "status": "INCOMPLETE",
+    "synthesis": "Advisory panel (INCOMPLETE): codex=ADVISORY | missing=agy,gemini,opencode,claude,crush,freebuff,hermes",
+    "trading_date": "2026-12-03"
+  },
+  "facts": {
+    "account_equity": 101283.05,
+    "buying_power": 405132.2,
+    "cash": 101283.05,
+    "day_pnl_usd": 0.0,
+    "fills": [],
+    "open_positions": [],
+    "shadow_by_strategy": {},
+    "trading_date": "2026-12-03"
+  },
+  "grades": []
+}

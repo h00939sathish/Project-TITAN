@@ -23,6 +23,14 @@ python scripts/paper_session.py
 python scripts/paper_session.py --tws
 ```
 
+### Alpaca paper (realtime IEX streaming)
+
+```bash
+python scripts/paper_session.py --mode broker-paper --intraday --data-feed iex --instruments SPY,QQQ
+```
+
+Uses `AlpacaRealtimeFeed` (`StockDataStream` on `DataFeed.IEX` by default, with REST historical warmup and `FeedHealthSnapshot` stall/recovery gating). Order routing still fails closed unless `TITAN_EXEC_CERT_REF` (or pool certificates) provides a valid signed execution certificate.
+
 ## Multi-timeframe monitoring
 
 Each strategy declares its trigger timeframe. When a bar closes on timeframe T,
@@ -104,6 +112,66 @@ releases it automatically. Review
 `execution.paper_runner_preflight_rejections`; the current registry is
 process-local, so an operator deployment must export/scrape these metrics for
 alerting. Any such rejection blocks routing.
+
+### Unified provider switching & live prices (ADR-045, proposed)
+
+Provider construction now has one entry point,
+`build_execution_providers(...)` in `src/titan/execution/provider_factory.py`,
+returning `(adapter, feed, compliance_policy, resolved_config)`:
+
+| Broker | Data provider | Adapter | Feed | Alpaca policy |
+|---|---|---|---|---|
+| `simulated` | `replay` | `SimulatedAdapter` | none (static cache) | no |
+| `alpaca` | `alpaca-iex` / `alpaca-sip` | `AlpacaAdapter` (paper only) | `AlpacaRealtimeFeed` | yes |
+| `tws` | `tws` | `IBKRPaperAdapter` (paper ports) | `TWSRealtimeFeed` | no |
+
+`scripts/paper_session.py` still exposes the legacy aliases, which resolve onto
+that matrix:
+
+```bash
+# --tws -> (broker=tws, data_provider=tws)
+python scripts/paper_session.py --tws --intraday --instruments SPY,QQQ
+# --mode broker-paper -> (broker=alpaca, data_provider=alpaca-<--data-feed>)
+python scripts/paper_session.py --mode broker-paper --intraday --data-feed iex
+python scripts/paper_session.py --mode broker-paper --intraday --data-feed sip
+# simulation / paper-preflight -> (broker=simulated, data_provider=replay)
+python scripts/paper_session.py --mode simulation
+```
+
+Explicit `--broker` / `--data-provider` CLI flags, and enforcing
+`AlpacaComplianceGate.validate_entry(...)` inside `paper_session.py`, are the
+P2B card (`t-20261202-24be0f`); until that lands, `paper_session.py` keeps the
+legacy aliases above and the daily-rebalance orchestrator remains the only
+path that calls the compliance gate.
+
+An unknown broker/provider, an empty instrument list for a realtime provider,
+or a construction failure stops the run before an engine exists. There is no
+silent fallback from a realtime feed to static data.
+
+`scripts/run_live_paper_session.py --live-prices` is an opt-in IEX refresh of
+the current valuation prices only. Cached bar history and the verified PIT
+earnings manifest remain authoritative. It never implies `--live` and never
+enables submission. If any symbol has no IEX bar or the last bar is older than
+900 s, the cycle aborts with `live_prices_uncovered` / `live_prices_stale`
+instead of reusing cached prices. Omit the flag to keep the offline static-cache
+path (default).
+
+### Scheduled EOD report gating
+
+`C:\Users\h0093\.hermes\scripts\titan_eod.bat` should pass `--if-live` to
+`scripts\run_eod_report.sh` so the `TITAN EOD Report` task only runs when a
+live paper session is actually active; without it, the report can run against a
+stale session directory.
+
+### ADR-042 certificate provisioning checklist (before `--live`)
+
+1. `TITAN_EXEC_REVOCATION_PATH`, `TITAN_EXEC_REVOCATION_PUBKEY`, and a positive
+   `TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS` are set; the signed list verifies.
+2. `TITAN_BROKER_TRUTH_MAX_AGE_SECONDS` is an explicit positive finite number.
+3. `TITAN_STATE_PATH` points at a durable, already-initialized non-halted state.
+4. Human-signed `TITAN_EXEC_CERT_REF` (single intent) or `TITAN_EXEC_CERT_REFS`
+   (`SYMBOL|SIDE` map) certificates bind the regenerated package digest.
+5. `scripts/check_adr_gate.py` passes and the targeted runner tests are green.
 
 ## Scheduler daemon operations (`ADR-040`)
 

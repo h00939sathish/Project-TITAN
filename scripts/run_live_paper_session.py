@@ -19,7 +19,7 @@ import json
 import math
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -40,6 +40,7 @@ from titan._core import (
     RiskConfig,
 )
 from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
+from titan.data.alpaca_feed import AlpacaDataFeed
 from titan.data.equities_universe import EquitiesUniverseManifest, build_equities_universe
 from titan.execution import PaperConfig, PaperTradingEngine, create_broker_paper_adapter
 from titan.operations._metrics_integration import (
@@ -66,6 +67,7 @@ CACHE_DIR = _REPO_ROOT / "research_data" / "intraday_5m"
 DAILY_REBALANCE_PACKAGE_MANIFEST_PATH = (
     _REPO_ROOT / "research" / "strategies" / "manifests" / "daily-rebalance.v1.json"
 )
+LIVE_PRICE_MAX_STALENESS_SECONDS = 900.0
 _REQUIRED_PACKAGE_PATHS = (
     "scripts/run_live_paper_session.py",
     "src/titan/data/equities_universe.py",
@@ -263,7 +265,51 @@ def _configured_account_id() -> str:
     return os.environ.get("TITAN_ACCOUNT_ID", "").strip() or "paper-1"
 
 
-def _load_universe_prices(manifest: EquitiesUniverseManifest) -> tuple[Any, pd.DataFrame, dict[str, float]]:
+def _refresh_current_prices_from_iex(
+    symbols: list[str],
+    *,
+    max_staleness_seconds: float = LIVE_PRICE_MAX_STALENESS_SECONDS,
+) -> dict[str, float]:
+    """Latest IEX close per symbol; fail closed on uncovered or stale bars (ADR-045)."""
+    feed = AlpacaDataFeed(paper=True, data_feed="iex")
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(days=1)
+    refreshed: dict[str, float] = {}
+    uncovered: list[str] = []
+    stale: list[str] = []
+    for sym in symbols:
+        bars = feed.fetch_intraday_bars(
+            sym, start=start, end=now, timeframe_minutes=5, limit=1000
+        )
+        if not bars:
+            uncovered.append(sym)
+            continue
+        try:
+            ts = datetime.fromisoformat(str(bars[-1].timestamp).replace("Z", "+00:00"))
+        except ValueError:
+            uncovered.append(sym)
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if (now - ts.astimezone(timezone.utc)).total_seconds() > max_staleness_seconds:
+            stale.append(sym)
+            continue
+        refreshed[sym] = round(float(bars[-1].close), 2)
+    if uncovered:
+        raise RuntimeError(
+            f"live_prices_uncovered: no fresh IEX bar for {', '.join(uncovered)}"
+        )
+    if stale:
+        raise RuntimeError(
+            f"live_prices_stale: last IEX bar older than {max_staleness_seconds:.0f}s "
+            f"for {', '.join(stale)}"
+        )
+    return refreshed
+
+
+def _load_universe_prices(
+    manifest: EquitiesUniverseManifest, *, live_prices: bool = False
+) -> tuple[Any, pd.DataFrame, dict[str, float]]:
     events_df = load_pit_earnings_events(EVENTS_PATH)
     series_map = {}
     for sym in manifest.universe:
@@ -280,6 +326,8 @@ def _load_universe_prices(manifest: EquitiesUniverseManifest) -> tuple[Any, pd.D
     current_prices = {
         sym: round(float(prices_df[sym].iloc[-1]), 2) for sym in prices_df.columns
     }
+    if live_prices:
+        current_prices = _refresh_current_prices_from_iex(list(current_prices))
     return events_df, prices_df, current_prices
 
 
@@ -336,6 +384,7 @@ def run_live_paper_rebalance(
     dry_run: bool = True,
     *,
     adapter_factory: Optional[Callable[[str, str], Any]] = None,
+    live_prices: bool = False,
 ) -> RebalanceSummary:
     load_dotenv()
 
@@ -352,7 +401,9 @@ def run_live_paper_rebalance(
                 max_stale_trading_days=max_pit_stale,
                 reference_date=reference_date,
             )
-            events_df, prices_df, current_prices = _load_universe_prices(manifest)
+            events_df, prices_df, current_prices = _load_universe_prices(
+                manifest, live_prices=live_prices
+            )
             if events_df is None:
                 events_df = verified_events
         except PitDataProvenanceError as exc:
@@ -508,7 +559,9 @@ def run_live_paper_rebalance(
             paper_runner_preflight_rejections.inc(tags={"reason_code": "TRADING_STATE_HALTED"})
             raise RuntimeError("Risk state is halted; trading state is not active")
 
-        events_df, prices_df, current_prices = _load_universe_prices(manifest)
+        events_df, prices_df, current_prices = _load_universe_prices(
+            manifest, live_prices=live_prices
+        )
         for symbol in prices_df.columns:
             engine.register_instrument(
                 Instrument(
@@ -577,4 +630,6 @@ def run_live_paper_rebalance(
 
 if __name__ == "__main__":
     dry_run = "--live" not in sys.argv
-    run_live_paper_rebalance(dry_run=dry_run)
+    # ADR-045: live prices are an opt-in data refresh, never an execution switch.
+    live_prices = "--live-prices" in sys.argv
+    run_live_paper_rebalance(dry_run=dry_run, live_prices=live_prices)

@@ -17,6 +17,7 @@ from scripts.schedule_alpaca_rebalance import (
     EodDebateResult,
     SchedulerCycleResult,
     _default_eod_debate_runner,
+    _default_eod_report_runner,
     derive_cycle_key,
     maybe_run_eod_debate_after_close,
     run_scheduler_cycle,
@@ -1043,3 +1044,103 @@ def test_cli_flags_for_eod_debate_in_scheduler_and_paper_session(
         ["--mode", "broker-paper", "--no-eod-debate"]
     )
     assert ps_args_disabled.no_eod_debate is True
+
+
+def test_default_eod_report_runner_invokes_daily_report_and_debate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subproc_calls: list[list[str]] = []
+    debate_calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        subproc_calls.append(list(cmd))
+        return SimpleNamespace(returncode=0)
+
+    def _fake_debate_main(argv: list[str] | None = None) -> int:
+        debate_calls.append(list(argv or []))
+        return 0
+
+    monkeypatch.setattr("scripts.schedule_alpaca_rebalance.subprocess.run", _fake_run)
+    monkeypatch.setattr("scripts.run_eod_debate.main", _fake_debate_main)
+
+    rc = _default_eod_report_runner("2026-11-24")
+    assert rc == 0
+    assert len(subproc_calls) == 1
+    assert subproc_calls[0][1].endswith("daily_telegram_report.py")
+    assert subproc_calls[0][2:] == ["2026-11-24", "--label", "EOD"]
+    assert debate_calls == [["2026-11-24", "--send-telegram"]]
+
+    # Report-only mode (e.g. TWS without Alpaca keys) skips debate cleanly
+    subproc_calls.clear()
+    debate_calls.clear()
+    rc_no_debate = _default_eod_report_runner("2026-11-24", include_debate=False)
+    assert rc_no_debate == 0
+    assert len(subproc_calls) == 1
+    assert debate_calls == []
+
+    # Non-zero return from daily report still runs debate and propagates non-zero rc
+    def _failing_report(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        subproc_calls.append(list(cmd))
+        return SimpleNamespace(returncode=2)
+
+    monkeypatch.setattr("scripts.schedule_alpaca_rebalance.subprocess.run", _failing_report)
+    subproc_calls.clear()
+    rc_fail = _default_eod_report_runner("2026-11-24")
+    assert rc_fail == 2
+    assert len(subproc_calls) == 1
+    assert debate_calls == [["2026-11-24", "--send-telegram"]]
+
+
+def test_paper_session_tws_triggers_eod_report_with_and_without_alpaca_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def _fake_maybe(**kwargs: Any) -> EodDebateResult:
+        calls.append(kwargs)
+        return EodDebateResult(
+            executed=True,
+            skipped=False,
+            reason_code="EOD_DEBATE_EXECUTED",
+            cycle_key="k-tws",
+            trading_date="2026-11-24",
+        )
+
+    monkeypatch.setattr(
+        "scripts.schedule_alpaca_rebalance.maybe_run_eod_debate_after_close",
+        _fake_maybe,
+    )
+    dummy_logger = SimpleNamespace(info=lambda *a, **kw: None, warning=lambda *a, **kw: None)
+
+    # Without Alpaca keys: uses wall-clock provider and report-only runner
+    monkeypatch.delenv("APCA_API_KEY_ID", raising=False)
+    monkeypatch.delenv("APCA_API_SECRET_KEY", raising=False)
+    done_dates: set[Any] = set()
+    paper_session._maybe_trigger_eod_debate(
+        mode="simulation",
+        use_tws=True,
+        no_eod_debate=False,
+        now=_et(2026, 11, 24, 16, 5, 0).astimezone(timezone.utc),
+        eod_done_dates=done_dates,
+        logger=dummy_logger,
+    )
+    assert len(calls) == 1
+    assert calls[0]["strategy_id"] == "tws-paper"
+    assert calls[0]["dry_run"] is False
+    assert "clock_provider" in calls[0]
+    assert "eod_debate_fn" in calls[0]
+
+    # With Alpaca keys: uses standard broker clock + full report & debate runner
+    monkeypatch.setenv("APCA_API_KEY_ID", "k")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "s")
+    calls.clear()
+    done_dates.clear()
+    paper_session._maybe_trigger_eod_debate(
+        mode="simulation",
+        use_tws=True,
+        no_eod_debate=False,
+        now=_et(2026, 11, 24, 16, 5, 0).astimezone(timezone.utc),
+        eod_done_dates=done_dates,
+        logger=dummy_logger,
+    )
+    assert calls == [{"dry_run": False, "strategy_id": "tws-paper"}]

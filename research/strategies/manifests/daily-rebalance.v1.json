@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "strategy_id": "daily-rebalance",
-  "package_version": "1.0.0",
+  "package_version": "1.1.0",
   "files": [
     {
       "path": "scripts/run_live_paper_session.py",
-      "sha256": "bb5a5c2ce23daba80900cc4c950d089bac995440641412ece10cedfade9d7558"
+      "sha256": "4c39772b0471231e788eee2fdd91a8468bd99197bf91422d6235d5e0d4ece446"
     },
     {
       "path": "src/titan/data/equities_universe.py",
@@ -32,5 +32,5 @@
       "sha256": "8c43a33a8d901f389b11a67ba9b69167d8442dc8305dac116e247485ece6a570"
     }
   ],
-  "package_digest": "cf383179a1ddde108ebec0648c014410117f145454f483a31ff91f26f1005d79"
+  "package_digest": "42415831011e0c45af17f5c3d299f0ddc418fb9f98f027526b75353f2c899562"
 }

@@ -11,6 +11,7 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -626,6 +627,23 @@ def _default_eod_debate_runner(trading_date: str) -> int:
     return run_eod_debate.main([trading_date, "--send-telegram"])
 
 
+def _default_eod_report_runner(
+    trading_date: str, *, include_debate: bool = True
+) -> int:
+    """Invoke the full EOD report + debate pipeline (matching scripts/run_eod_report.sh)."""
+    report_script = _REPO_ROOT / "scripts" / "daily_telegram_report.py"
+    proc = subprocess.run(
+        [sys.executable, str(report_script), trading_date, "--label", "EOD"],
+        cwd=str(_REPO_ROOT),
+        check=False,
+    )
+    rc_report = int(proc.returncode)
+    rc_debate = 0
+    if include_debate:
+        rc_debate = int(_default_eod_debate_runner(trading_date))
+    return rc_report if rc_report != 0 else rc_debate
+
+
 def maybe_run_eod_debate_after_close(
     *,
     dry_run: bool = True,
@@ -663,7 +681,7 @@ def maybe_run_eod_debate_after_close(
     wall_impl = wall_clock or _default_wall_clock
     trading_day_impl = is_trading_day_fn or is_trading_day
     early_close_impl = is_early_close_fn or is_early_close
-    eod_debate_impl = eod_debate_fn or _default_eod_debate_runner
+    eod_debate_impl = eod_debate_fn or _default_eod_report_runner
 
     reading = _read_validated_clock(
         clock_provider=clock_impl,

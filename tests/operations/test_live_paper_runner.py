@@ -1206,3 +1206,83 @@ def test_real_engine_armed_e2e_revoked_certificate_blocks_submission(
     assert summary.orders_dispatched == 0
     assert summary.orders_rejected > 0
     assert adapter.placed == []
+
+# --- ADR-045: opt-in live IEX price refresh -------------------------------
+
+class _FakeIexFeed:
+    """Offline stand-in for AlpacaDataFeed's intraday fetch."""
+
+    def __init__(self, bars_by_symbol):
+        self._bars = bars_by_symbol
+        self.calls: list[str] = []
+
+    def fetch_intraday_bars(self, symbol, **kwargs):
+        self.calls.append(symbol)
+        return self._bars.get(symbol, [])
+
+
+def _iex_bar(close: float, age_seconds: float = 30.0):
+    ts = datetime.now(timezone.utc) - timedelta(seconds=age_seconds)
+    return SimpleNamespace(symbol="X", timestamp=ts.isoformat(), close=close)
+
+
+def test_live_prices_refresh_current_prices_but_keep_cached_history(
+    patched_runner, monkeypatch, prices_df
+):
+    feed = _FakeIexFeed({sym: [_iex_bar(999.0)] for sym in SYMBOLS})
+    monkeypatch.setattr(runner, "AlpacaDataFeed", lambda **kwargs: feed)
+    manifest = SimpleNamespace(universe=list(SYMBOLS))
+
+    _, loaded_prices, current_prices = runner._load_universe_prices(
+        manifest, live_prices=True
+    )
+
+    assert set(feed.calls) == set(SYMBOLS)
+    assert current_prices == {sym: 999.0 for sym in SYMBOLS}
+    assert loaded_prices.iloc[-1].round(2).to_dict() == (
+        prices_df.iloc[-1].round(2).to_dict()
+    )
+
+
+def test_live_prices_fail_closed_when_a_symbol_is_uncovered(
+    patched_runner, monkeypatch
+):
+    feed = _FakeIexFeed({sym: [_iex_bar(10.0)] for sym in SYMBOLS[:-1]})
+    monkeypatch.setattr(runner, "AlpacaDataFeed", lambda **kwargs: feed)
+    manifest = SimpleNamespace(universe=list(SYMBOLS))
+
+    with pytest.raises(RuntimeError, match="live_prices_uncovered"):
+        runner._load_universe_prices(manifest, live_prices=True)
+
+
+def test_live_prices_fail_closed_when_the_last_bar_is_stale(
+    patched_runner, monkeypatch
+):
+    feed = _FakeIexFeed(
+        {sym: [_iex_bar(10.0, age_seconds=runner.LIVE_PRICE_MAX_STALENESS_SECONDS + 60)] for sym in SYMBOLS}
+    )
+    monkeypatch.setattr(runner, "AlpacaDataFeed", lambda **kwargs: feed)
+    manifest = SimpleNamespace(universe=list(SYMBOLS))
+
+    with pytest.raises(RuntimeError, match="live_prices_stale"):
+        runner._load_universe_prices(manifest, live_prices=True)
+
+
+def test_dry_run_with_live_prices_stays_non_executable(
+    patched_runner, monkeypatch, fake_engines
+):
+    feed = _FakeIexFeed({sym: [_iex_bar(123.0)] for sym in SYMBOLS})
+    monkeypatch.setattr(runner, "AlpacaDataFeed", lambda **kwargs: feed)
+
+    def _no_adapter(*args, **kwargs):
+        raise AssertionError("live prices must not construct a broker adapter")
+
+    summary = runner.run_live_paper_rebalance(
+        dry_run=True, adapter_factory=_no_adapter, live_prices=True
+    )
+
+    assert set(feed.calls) == set(SYMBOLS)
+    assert fake_engines == []
+    assert summary.orders_dispatched == 0
+    assert summary.dispatched_orders == ()
+    assert len(summary.planned_orders) > 0
