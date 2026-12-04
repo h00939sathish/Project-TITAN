@@ -22,6 +22,7 @@ knowledge/certifications/2026-12-04-execution-boundary-inventory.md.
 from __future__ import annotations
 
 import ast
+import json
 import uuid
 import warnings
 from datetime import datetime, timezone
@@ -32,11 +33,16 @@ import pytest
 
 from titan._core import Money, RiskConfig, TradeIntent
 from titan.execution.engine import PaperConfig, PaperTradingEngine
+from titan.research.db import ResearchDB
+from titan.research.qualification import QualifiedStrategyPool
+from titan.strategies.registry import get_registry
+from tests.fixtures.session_init import initialize_fresh
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "titan"
 SCRIPTS_ROOT = REPO_ROOT / "scripts"
 DASHBOARD_ROOT = REPO_ROOT / "dashboard"
+EQ_009_BUNDLE = REPO_ROOT / "research" / "equities" / "results" / "EQ-009-evidence-bundle.json"
 
 MUTATING_BROKER_METHODS = frozenset({
     "place_order",
@@ -253,10 +259,25 @@ class _RecordingAdapter:
     def __init__(self) -> None:
         self.submitted: list[object] = []
         self.heartbeats = 0
+        self.authenticate_calls = 0
 
     def heartbeat(self):
         self.heartbeats += 1
         return SimpleNamespace(connected=True)
+
+    def authenticate(self):
+        # start() contacts the adapter here; a spy session keeps the engine
+        # "armed" without any real broker. Recorded so a test can assert the
+        # adapter was only ever asked to authenticate, never to route an order.
+        self.authenticate_calls += 1
+        return SimpleNamespace(
+            session_id="spy-session",
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    def tick(self, order_id):
+        # Only consulted for open orders; none are ever placed through the spy.
+        return None
 
     def place_order(self, intent):
         self.submitted.append(intent)
@@ -326,3 +347,158 @@ def test_fail_closed_session_rejects_certified_intent_before_adapter(
     assert result.accepted is False
     assert result.rejection_reason
     assert adapter.submitted == []
+
+
+def _crossover_series() -> list[float]:
+    # A down-then-up ramp that makes the fast MA cross above the slow MA: a pool
+    # that *did* load these strategies fires here (see the force-loaded negative
+    # control below), so an empty/blocked pool staying silent is a real signal,
+    # not an inert price series.
+    down = [2.00 - 0.01 * i for i in range(40)]
+    up = [down[-1] + 0.02 * i for i in range(40)]
+    return down + up
+
+
+def test_unqualified_and_negative_result_strategies_never_reach_the_adapter(
+    tmp_path,
+) -> None:
+    """Regression: CANDIDATE / FAILED / absorbing ``negative_result`` rows are
+    skipped by :meth:`QualifiedStrategyPool.load_qualified` *before* the
+    registry-membership check, so they can never vote, emit an intent, or touch
+    a broker adapter — even across a series that would otherwise fire the signal.
+
+    This freezes the ADR-022 gate-only qualification invariant and the
+    ADR-029/030 absorbing-negative-result guarantee at the execution boundary.
+    """
+    db_path = tmp_path / "research.db"
+    db = ResearchDB(str(db_path))
+    # Registered strategy ids, so a leak here can only be a *status* failure.
+    db.set_qualification("ma-crossover", status="CANDIDATE")
+    db.set_qualification("mean-reversion", status="FAILED")
+    db.set_qualification("rsi", status="negative_result")
+    db.close()
+
+    registered = get_registry().list_ids()
+    assert {"ma-crossover", "mean-reversion", "rsi"}.issubset(registered), (
+        "premise: these must be registered ids, else the empty pool would not "
+        "prove the *status* gate"
+    )
+
+    pool = QualifiedStrategyPool(db_path=str(db_path), account_id="paper-1")
+    loaded = pool.load_qualified(include_watchlist=True)
+
+    assert loaded == [], f"unqualified/negative strategies leaked into the pool: {loaded}"
+    assert pool.active_count == 0
+
+    adapter = _RecordingAdapter()
+    engine = _engine(tmp_path, adapter)
+    initialize_fresh(engine)
+    engine.start()
+    try:
+        assert adapter.authenticate_calls == 1  # armed via adapter, but never routed
+        assert adapter.submitted == []
+        for price in _crossover_series():
+            decision = pool.on_price("SPY", price)
+            if decision is not None:  # defensive: an empty pool must never emit
+                engine.submit_intent(decision, correlation_id=_correlation_id())
+            assert decision is None, (
+                f"blocked pool emitted an intent at {price}: {decision}"
+            )
+        assert pool.qualified_ids == []
+        assert adapter.submitted == [], (
+            "unqualified/negative-result strategy reached the broker adapter"
+        )
+
+        # Negative control: force-loading the SAME ids (bypasses the status gate)
+        # makes this exact series *emit intents*, proving the silence above is the
+        # qualification status — not an inert price series or a dead pool. These
+        # intents are only captured here, never submitted to the engine.
+        force = QualifiedStrategyPool(db_path=str(db_path), account_id="paper-1")
+        assert force.load_explicit(["ma-crossover", "mean-reversion", "rsi"]) == [
+            "ma-crossover",
+            "mean-reversion",
+            "rsi",
+        ]
+        assert force.active_count == 3
+        fired = [x for x in _crossover_series() if force.on_price("SPY", x) is not None]
+        assert fired, "force-loaded pool should emit intents on the crossover series"
+        assert adapter.submitted == []  # capturing, never routing, the control intents
+    finally:
+        engine.stop()
+
+
+def test_load_qualified_still_admits_qualified_status(tmp_path) -> None:
+    """Positive control for the pool gate: a QUALIFIED row *is* loaded, proving
+    the block in the sibling test is the qualification status — not a dead pool,
+    a missing DB, or an unregistered strategy id."""
+    db_path = tmp_path / "research.db"
+    db = ResearchDB(str(db_path))
+    db.set_qualification("ma-crossover", status="QUALIFIED")
+    db.close()
+
+    pool = QualifiedStrategyPool(db_path=str(db_path), account_id="paper-1")
+    loaded = pool.load_qualified(include_watchlist=True)
+
+    assert loaded == ["ma-crossover"], loaded
+    assert pool.active_count == 1
+
+
+def test_no_registered_strategy_carries_a_baked_qualification() -> None:
+    """ADR-022: every registration ships ``qualified_variants == frozenset()`` so
+    QUALIFIED can only be granted by the promotion gate writing the research DB,
+    never hardcoded at import time."""
+    registry = get_registry()
+    strategy_ids = registry.list_ids()
+    assert strategy_ids, "strategy registry is empty — scanner is silently passing"
+    baked = [
+        sid
+        for sid in strategy_ids
+        if registry.get(sid).qualified_variants != frozenset()
+    ]
+    assert not baked, f"strategies with baked-in qualification: {baked}"
+
+
+def test_eq009_is_persistently_an_absorbing_negative_result() -> None:
+    """ADR-029/030: the EQ-009 evidence bundle must remain a ``negative_result``
+    with an explicit mechanism-failure classification; a silent flip back to a
+    promotable verdict is what this guards against."""
+    assert EQ_009_BUNDLE.exists(), f"missing EQ-009 evidence bundle at {EQ_009_BUNDLE}"
+    bundle = json.loads(EQ_009_BUNDLE.read_text(encoding="utf-8"))
+    assert bundle["gates"]["verdict"] == "negative_result"
+    assert bundle["gates"]["failure_mode"] == "mechanism_failure"
+
+
+def test_uncertified_negative_result_intent_never_reaches_armed_adapter(
+    tmp_path,
+) -> None:
+    """An uncertified ``EQ-009`` (absorbing-negative) intent is refused *durably*
+    with zero adapter submissions even when the engine is armed, started and
+    connected to the spy — the certificate gate precedes any broker routing."""
+    adapter = _RecordingAdapter()
+    engine = _engine(tmp_path, adapter)
+    initialize_fresh(engine)
+    engine.start()
+
+    eq009 = TradeIntent(
+        strategy_id="EQ-009",
+        strategy_package_digest="b" * 64,
+        account_id="paper-1",
+        instrument_id="EURUSD",
+        side="BUY",
+        quantity="1",
+        order_type="MARKET",
+        time_in_force="DAY",
+        risk_profile_version="1.0",
+        market_data_timestamp=datetime.now(timezone.utc).isoformat(),
+        price="1.0500",
+        certificate_ref=None,
+    )
+    try:
+        with pytest.raises(ValueError, match="(?i)certificate"):
+            engine.submit_intent(eq009, correlation_id=_correlation_id())
+
+        assert adapter.submitted == [], (
+            "uncertified EQ-009 intent reached the broker adapter"
+        )
+    finally:
+        engine.stop()

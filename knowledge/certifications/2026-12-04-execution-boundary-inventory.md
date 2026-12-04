@@ -7,9 +7,13 @@ Canonical production path:
 
     TradeIntent -> PaperTradingEngine.submit_intent() -> RiskGate -> BrokerAdapter.place_order()
 
-Enforcement: `tests/architecture/test_execution_boundary.py` (7 tests). The test scans
+Enforcement: `tests/architecture/test_execution_boundary.py` (12 tests). The test scans
 `src/titan`, `scripts/`, and `dashboard/` with AST analysis on every pytest run, so CI
-(`pytest tests/`) blocks new boundary bypasses.
+(`pytest tests/`) blocks new boundary bypasses. Runtime tests additionally prove that
+CANDIDATE / FAILED / absorbing `negative_result` research rows never load into
+`QualifiedStrategyPool` (and never reach a broker adapter), that no registration carries a
+baked-in `qualified_variants`, and that an uncertified `EQ-009` intent is refused before any
+adapter contact even on an armed, started engine.
 
 ## Source (`src/titan`) mutating broker calls
 
@@ -46,7 +50,7 @@ broker directly.
 
 | Script | Classification | Evidence |
 |---|---|---|
-| `paper_session.py` | canonical engine path | builds adapter + `PaperTradingEngine` (836, 710); known P0 defect: TWS→`SimulatedAdapter` fallback at 320-343 (Task 1, lease-blocked) |
+| `paper_session.py` | canonical engine path | builds adapter + `PaperTradingEngine` via `_build_adapter`/`_connect_broker_adapter`; TWS/broker provider failure now fails closed with `TWS_PROVIDER_UNAVAILABLE` (Task 1: `d3a6f11` P2B baseline + `72e184f`/`1fe54f9`) — no silent `SimulatedAdapter`/`AlpacaAdapter`/synthetic-price fallback. Covered by `tests/operations/test_paper_session_provider_fail_closed.py`. |
 | `init_session.py` | canonical engine path | imports `_build_adapter` from `paper_session` |
 | `papertrade.py` | canonical engine path (disarmed) | `AlpacaAdapter` (72) + engine (78); `submit_intent` (144, 166) rejects unsigned `certificate_ref="backtest-cert"` |
 | `run_live_paper_session.py` | canonical engine path | `PaperTradingEngine` (535); ADR-042 preflight before adapter construction |
@@ -75,20 +79,16 @@ in `dashboard/` fails the suite; `/api/control/kill` remains 403/405 per existin
 The static test is defense-in-depth. Every submission still passes certificate
 validation, nonce reservation, revocation checks, broker-truth freshness, adapter
 health, trading state, kill switch, instrument eligibility, circuit breaker, and
-`RiskGate` before any adapter call (see `specifications/Execution.spec.md`). The two
-engine spy tests assert zero adapter submissions for an uncertified intent and for a
-certified intent on a fresh fail-closed (`Halted`) engine.
+`RiskGate` before any adapter call (see `specifications/Execution.spec.md`). Engine spy tests
+assert zero adapter submissions for an uncertified intent, for a certified intent on a fresh
+fail-closed (`Halted`) engine, for an uncertified `EQ-009` intent on an armed/started engine,
+and for a `QualifiedStrategyPool` loaded only with CANDIDATE/FAILED/negative-result rows (the
+same ids load and fire once a row is QUALIFIED, so the block is proven to be the status gate).
 
-## Verification observed
+## Verification observed (Task 2 closure)
 
-- `pytest tests/architecture/test_execution_boundary.py -q` → 7 passed.
-- `pytest tests/architecture tests/execution -q` → 55 passed (baseline before change: 48 passed).
-- `pytest tests/ -q` → 1723 passed, 16 skipped (exit 0).
+- `pytest tests/architecture/test_execution_boundary.py -q` → 12 passed (was 7; +5 strategy-qualification / negative-result regressions).
+- `pytest tests/architecture tests/execution -q` → 60 passed (baseline before change: 48 passed).
+- `pytest tests/architecture/ tests/execution/ tests/operations/test_paper_session_provider_fail_closed.py tests/operations/test_live_paper_runner.py tests/test_execution_integrity.py -q` → 142 passed.
 - `python scripts/check_adr_gate.py` → passed, 41 ADR files.
-
-## Concurrency note
-
-`scripts/paper_session.py` (Task 1 P0 fix) and `scripts/eod_report_watcher.py` are
-leased by another live session (`s-20261204-320fa8`); they were read and classified but
-not modified. `scripts/eod_report_watcher.py` shows a concurrent modification in
-`git status` that is not part of this commit.
+- `git diff --check` → clean.
