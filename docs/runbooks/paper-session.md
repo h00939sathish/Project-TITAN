@@ -199,6 +199,57 @@ stale session directory.
    (`SYMBOL|SIDE` map) certificates bind the regenerated package digest.
 5. `scripts/check_adr_gate.py` passes and the targeted runner tests are green.
 
+## Certified golden paper path (fake broker, zero credentials)
+
+`tests/operations/test_golden_paper_path.py` is the reproducible certification of the
+canonical order path — real `PaperTradingEngine`, `RiskGate`, `EventStore`,
+`DailyRebalanceOrchestrator`, and `run_live_paper_rebalance` — driven against a
+deterministic in-memory `BrokerAdapter` instead of a live broker.
+
+```bash
+.\.venv\Scripts\python.exe -m pytest tests/operations/test_golden_paper_path.py -q
+```
+
+**Scope of the certification.** It proves deterministic execution and runner plumbing
+only: `can_qualify=False`, the release gate stays `HOLD`, `EQ-009` stays
+`negative_result`, and zero strategy in `src/titan/strategies/registrations.py` is
+`QUALIFIED`. The certificates, manifests, revocation bundles, and strategy package are
+synthetic test fixtures written under `tmp_path`; a green run is never evidence of alpha,
+promotion eligibility, or broker connectivity.
+
+**Zero-credential guarantee.** Every engine in the suite is built through
+`build_execution_providers(...)` with an `adapter_factory`, which bypasses all
+`APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` / `APCA_API_BASE_URL` paths. `scripts.run_live_paper_session.load_dotenv`
+is monkeypatched to a no-op and all `APCA_*` / `TITAN_*` variables are cleared, so the
+suite passes from a clean checkout with no `.env` present. The repository's live state
+files (`.titan_state.db`, `.titan_state.json`, `.titan_scheduler_state.json`) are
+SHA-256 compared before and after each test and must be byte-identical.
+
+| Outcome | What a green run certifies |
+|---|---|
+| 1 accepted + full fill | compliance gate → engine → risk gate → `place_order()`, with `OrderSubmitted`/`OrderFilled` durably recorded and a `client_order_id` derived deterministically from the cycle key |
+| 2 broker rejection | ledger, position, and cash unchanged; no phantom event |
+| 3 partial then full | completion discovered through `poll_fills()` / `tick()`, never assumed |
+| 4 disconnect | `heartbeat().connected == False` blocks routing fail-closed before the adapter; only a reconnect plus an authorized kill-switch release resumes routing |
+| 5 duplicate submission | suppressed by `client_order_id` with zero second `place_order()`; a conflicting payload for the same key is durably rejected |
+| 6 timeout / `UNKNOWN` | order parked in `OrderState.Unknown`, kill switch latched, `orders_unknown` incremented, never blindly resent, resolved from broker truth by idempotency key |
+| 7 external cancel | discovered via `poll_fills()` / `reconcile()` with no phantom fill and no blind resend |
+
+The suite additionally certifies restart recovery (portfolio, certificate nonces, and the
+revocation watermark reloaded from the durable store), that corrupt, empty, or
+malformed-nonce state enters or remains `HALTED` with zero routing, that critical
+reconciliation drift halts routing while preserving the durable state and the broker
+snapshots,
+that certificate/revocation/broker-truth/PIT-provenance failures each yield zero intents
+and zero adapter calls, and that `run_live_paper_rebalance(dry_run=True)` builds zero
+adapters and zero engines even with certificates configured.
+
+**Operator use after an incident.** Re-run the suite at the pinned commit before any
+re-enablement to separate an execution-plumbing regression from a vendor/data fault. It
+is a plumbing gate, not a substitute for reconciliation against real broker truth; the
+two-person arming and release procedures above still apply, and a green suite never
+justifies `--live`.
+
 ## Scheduler daemon operations (`ADR-040`)
 
 `scripts/schedule_alpaca_rebalance.py` runs in dry-run mode by default (`dry_run=True`).

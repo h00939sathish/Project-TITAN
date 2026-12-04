@@ -36,6 +36,11 @@ Incidents are detected through:
 3. Run reconciliation against broker truth to identify drift sources and resolve any `Unknown` orders without blind resend
 4. Inspect `.titan_india_state.json` and `.titan_scheduler_state.json` (read-only) if `HALTED` or `SCHEDULER_LEDGER_CORRUPT` occurred
 5. Check adapter health, broker clock freshness, and PIT manifest SHA-256 digests (`data.pit_digest_valid`)
+6. Re-run the certified golden paper path (`tests/operations/test_golden_paper_path.py`,
+   see `docs/runbooks/paper-session.md`) at the pinned commit to separate an
+   execution-plumbing regression from a vendor, credential, or market-data fault. The
+   suite runs against a deterministic fake broker with zero credentials and synthetic
+   fixtures, so it is safe to run during an incident and leaves no state behind.
 
 ## Recovery
 
@@ -115,6 +120,37 @@ or `execution.paper_runner_preflight_rejections`; engine refuses to route intent
        --approver alice --approver bob --rationale "state loss on INC-<n>"
    ```
 
+### Certified golden-path re-verification (fake broker, zero credentials)
+
+`tests/operations/test_golden_paper_path.py` certifies the canonical order path against a
+deterministic fake broker, a synthetic strategy package, and ephemeral test certificates
+under `tmp_path`. Use it during recovery as a plumbing gate, never as promotion evidence:
+`can_qualify=False`, the release gate stays `HOLD`, and `EQ-009` stays `negative_result`.
+
+```bash
+.\.venv\Scripts\python.exe -m pytest tests/operations/test_golden_paper_path.py -q
+```
+
+| Failure points at | Likely investigation target |
+|---|---|
+| Outcome 1/2 (routing, ledger, cash) | `PaperTradingEngine.submit_intent`, `RiskGate`, cost/fee ledger, event-store persistence |
+| Outcome 3/7 (`poll_fills()` / `reconcile()` discovery) | fill-poll loop, `tick()` state mapping, external-action reconciliation |
+| Outcome 4 (disconnect) | adapter heartbeat and fail-closed session posture; verify routing stays blocked until reconnect plus authorized release |
+| Outcome 5 (duplicate key) | `client_order_id` derivation and dedupe; a second `place_order()` is a defect, not a retry |
+| Outcome 6 (`UNKNOWN`) | idempotency-key recovery from broker truth; the kill switch must stay latched and the order must never be blindly resent |
+| Restart / malformed nonce / unreadable store | durable recovery in `start()`; the correct outcome is `HALTED` with zero routing |
+| Drift / broker-truth freshness / revocation / PIT | the corresponding gate, not the adapter |
+
+**Rollback and state-preservation rules for this suite.** The suite must not touch the
+live ledgers: it clears `APCA_*` / `TITAN_*` environment variables, no-ops
+`scripts.run_live_paper_session.load_dotenv`, and SHA-256 compares `.titan_state.db`,
+`.titan_state.json`, and `.titan_scheduler_state.json` before and after each test. If a
+run modifies one of those files, treat it as a test-isolation defect and preserve the
+changed file for inspection — do not delete or reset it to make the suite pass, and never
+edit a production state file to clear a halted condition. A suite failure alone does not
+authorize re-enablement; recovery still requires root-cause fix, reconciliation against
+broker truth, and the two-person release in steps 3–5 above.
+
 ## Learning
 
 1. Document in `knowledge/incidents/<date>-<description>.md`
@@ -124,6 +160,8 @@ or `execution.paper_runner_preflight_rejections`; engine refuses to route intent
 
 ## Drill schedule
 
-- Monthly: broker disconnect drill
-- Monthly: state store loss drill
+- Monthly: broker disconnect drill (outcome 4 of the certified golden path automates this)
+- Monthly: state store loss drill (covered by the restart, malformed-nonce, and
+  unreadable-store cases of `tests/operations/test_golden_paper_path.py`)
+- Monthly: certified golden paper path re-run at the pinned SHA with zero credentials
 - Quarterly: full recovery drill
