@@ -366,8 +366,6 @@ def _connect_broker_adapter(broker: str) -> SimulatedAdapter | AlpacaAdapter:
         try:
             adapter = IBKRPaperAdapter()
             adapter.authenticate()
-        except AdapterError:
-            raise
         except Exception as exc:
             raise AdapterError(
                 f"TWS_PROVIDER_UNAVAILABLE: {exc}", "connection"

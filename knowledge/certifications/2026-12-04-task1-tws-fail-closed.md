@@ -31,9 +31,11 @@ A TWS failure never degrades to `SimulatedAdapter`, `AlpacaAdapter`, or
 - `_build_adapter`: `use_tws` now delegates to `_connect_broker_adapter("tws")` and
   returns only a connected `IBKRPaperAdapter` or raises — the old
   "falling back to SimulatedAdapter" / "using SimulatedAdapter" branches are gone.
-- `_connect_broker_adapter("tws")`: constructor/`authenticate()` wrapped; a non-
-  `AdapterError` is re-raised as `AdapterError("TWS_PROVIDER_UNAVAILABLE: {exc}",
-  "connection") from exc`; heartbeat loss raises `AdapterError(
+- `_connect_broker_adapter("tws")`: any constructor/`authenticate()` exception —
+  including an `authenticate()`-raised `AdapterError` (e.g. the TWS authentication
+  timeout) — is re-raised as `AdapterError("TWS_PROVIDER_UNAVAILABLE: {exc}",
+  "connection") from exc`, with the classification normalized to `connection` and the
+  original error kept on `__cause__`; heartbeat loss raises `AdapterError(
   "TWS_PROVIDER_UNAVAILABLE: IBKR adapter heartbeat failed", "connection")`.
 - New helper `_tws_data_feed_connected(feed)` reads `feed._client.serverVersion()`.
 - `StrategyRunner`: new `tws` kwarg; `_fetch_live_data` fails closed on an empty fetch
@@ -70,11 +72,11 @@ Command: `.\.venv\Scripts\python.exe -m pytest tests/operations/test_paper_sessi
 
 Output (tail):
 
-    9 passed, 1 warning in 0.39s
+    10 passed, 1 warning in 0.34s
 
 ## Full verification
 
-- `.\.venv\Scripts\python.exe -m pytest tests/operations/test_paper_session_provider_fail_closed.py tests/operations/test_provider_gateway.py tests/operations/test_live_paper_runner.py tests/architecture/test_execution_boundary.py tests/execution/test_provider_factory.py tests/test_execution_integrity.py -q` → `114 passed, 1 warning`.
+- `.\.venv\Scripts\python.exe -m pytest tests/operations/test_paper_session_provider_fail_closed.py tests/operations/test_provider_gateway.py tests/operations/test_live_paper_runner.py tests/architecture/test_execution_boundary.py tests/execution/test_provider_factory.py tests/test_execution_integrity.py -q` → `115 passed, 1 warning`.
 - `.\.venv\Scripts\python.exe scripts/check_adr_gate.py` → `[ADR GATE PASSED] All 41 ADR files adhere to governance header standards.`
 - `git diff --check` → clean (only a pre-existing `core.autocrlf` CRLF→LF normalization
   notice for `scripts/paper_session.py`; no whitespace or conflict-marker findings, exit 0).
@@ -83,11 +85,19 @@ Output (tail):
 
 ## Commits
 
-- Base commit (parent of this work): `d3a6f11d42873f541e9d61b493a6513fff5b2a03`
-  (`feat(alpaca-backtest-and-core-fees)`).
-- Final commit: the single Task-1 commit `fix(execution): fail closed on broker provider
-  failure` created from this evidence set; its SHA is recorded in the operator completion
-  report (a certification cannot contain its own commit hash).
+Task 1 ships as two local, unpushed commits on `feat/alpaca-backtest-and-core-fees`:
+
+- Base commit (parent): `d3a6f11d42873f541e9d61b493a6513fff5b2a03`.
+- `72e184fe815fb48c3dfd5d9539054bf17342c2d3` — `fix(execution): fail closed on broker
+  provider failure`: the Task-1 change (`_build_adapter` → `_connect_broker_adapter("tws")`
+  delegation, TWS `StrategyRunner` posture, `main()` data-feed gate, docs/specs, tests).
+- Follow-up correction commit (this evidence file) — `fix(execution): normalize TWS
+  authenticate errors under TWS_PROVIDER_UNAVAILABLE`: removes the
+  `except AdapterError: raise` pass-through so an `authenticate()`-raised `AdapterError`
+  (the TWS auth-timeout path) also carries the stable code with classification
+  `connection`; adds test `(g)` and aligns `specifications/Execution.spec.md`. Its own
+  SHA is recorded in the operator completion report (a certification cannot embed its own
+  commit hash).
 
 ## Scope compliance
 

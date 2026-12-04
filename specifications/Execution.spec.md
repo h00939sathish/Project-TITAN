@@ -236,9 +236,11 @@ See `FAILURE_MATRIX.md`:
   `_build_adapter(mode, use_tws=False)` is unchanged so `scripts/init_session.py`
   (`_build_adapter(args.mode, use_tws=False)`) keeps its simulation/Alpaca behavior.
 - **Detection:** `_connect_broker_adapter("tws")` constructs `IBKRPaperAdapter()` and
-  calls `authenticate()`; any constructor/auth error other than an `AdapterError` is
-  re-raised as `AdapterError("TWS_PROVIDER_UNAVAILABLE: {exc}", "connection")` with the
-  original error preserved on `__cause__`, and `heartbeat().connected == False` raises
+  calls `authenticate()`; any constructor/auth error — including an
+  `authenticate()`-raised `AdapterError` — is re-raised as
+  `AdapterError("TWS_PROVIDER_UNAVAILABLE: {exc}", "connection")` with the original error
+  preserved on `__cause__` and the classification normalized to `connection`, and
+  `heartbeat().connected == False` raises
   `AdapterError("TWS_PROVIDER_UNAVAILABLE: IBKR adapter heartbeat failed", "connection")`.
   For the non-intraday daily-data path, after `feed = TWSDataFeed()` the runner checks
   `_tws_data_feed_connected(feed)` (`feed._client.serverVersion() is not None`); an

@@ -207,3 +207,21 @@ def test_main_exits_on_disconnected_nonintraday_tws_data_feed(monkeypatch, tmp_p
     assert excinfo.value.code != 0
     assert "TWS_PROVIDER_UNAVAILABLE" in captured.out
     assert store.get("engine", 0) == 0
+
+
+def test_build_adapter_auth_adaptererror_still_normalized(monkeypatch):
+    """(g) authenticate() raising an AdapterError is still wrapped as TWS_PROVIDER_UNAVAILABLE."""
+    store: dict[str, int] = {}
+    original = AdapterError("IBKR authentication timeout", "authentication")
+    monkeypatch.setattr(
+        "titan.execution.ibkr_adapter.IBKRPaperAdapter", _fake_ibkr(auth_exc=original)
+    )
+    monkeypatch.setattr(paper_session, "SimulatedAdapter", _spy("sim", store))
+
+    with pytest.raises(AdapterError) as excinfo:
+        paper_session._build_adapter("simulation", use_tws=True)
+
+    assert "TWS_PROVIDER_UNAVAILABLE" in str(excinfo.value)
+    assert excinfo.value.__cause__ is original
+    assert excinfo.value.classification == "connection"
+    assert store.get("sim", 0) == 0
