@@ -1,6 +1,11 @@
 """Live operational tests against real TWS (paper, port 7497).
 
-Run:  python scripts/ops_test_live.py
+This is a test-only diagnostic: it places real TWS paper orders directly through
+IBKRPaperAdapter, outside the canonical PaperTradingEngine -> RiskGate boundary.
+It must be run deliberately:
+
+    TITAN_OPS_LIVE_CONFIRM=1 python scripts/ops_test_live.py
+    python scripts/ops_test_live.py --yes-place-paper-orders
 
 Tests (each uses its own API client id — does not touch the live session):
   T1  Disconnect/reconnect: force a client disconnect, verify heartbeat fails,
@@ -152,6 +157,14 @@ def test_external_cancel() -> None:
 
 
 if __name__ == "__main__":
+    if os.environ.get("TITAN_OPS_LIVE_CONFIRM") != "1" and "--yes-place-paper-orders" not in sys.argv:
+        print(
+            "REFUSED: this diagnostic places real TWS paper orders directly through "
+            "IBKRPaperAdapter, outside PaperTradingEngine -> RiskGate -> BrokerAdapter.\n"
+            "Set TITAN_OPS_LIVE_CONFIRM=1 or pass --yes-place-paper-orders to confirm.",
+            flush=True,
+        )
+        sys.exit(2)
     test_reconnect()
     test_external_cancel()
     print(f"\n=== RESULT: {len(PASS)} passed, {len(FAIL)} failed ===", flush=True)
