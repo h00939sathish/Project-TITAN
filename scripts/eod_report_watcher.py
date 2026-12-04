@@ -61,6 +61,9 @@ def _session_config_is_live(config_path: Path) -> bool:
         return False
     if not isinstance(data, dict):
         return False
+    broker = str(data.get("broker") or "").strip().lower()
+    if broker:
+        return broker in ("alpaca", "tws")
     return bool(data.get("tws")) or data.get("mode") == "broker-paper"
 
 
@@ -81,6 +84,9 @@ def is_live_paper_command(
     if "paper_session.py" in cmdline:
         if _has_cli_flag(cmdline, "--status-only"):
             return False
+        cli_broker = _extract_cli_option(cmdline, "--broker")
+        if cli_broker is not None:
+            return cli_broker.strip().lower() in ("alpaca", "tws")
         if _has_cli_flag(cmdline, "--tws"):
             return True
         cli_mode = _extract_cli_option(cmdline, "--mode")
