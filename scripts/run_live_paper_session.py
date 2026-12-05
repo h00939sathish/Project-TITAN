@@ -50,6 +50,7 @@ from titan.operations._metrics_integration import (
     pit_provenance_rejections,
 )
 from titan.operations.daily_rebalance import DailyRebalanceOrchestrator, RebalanceSummary
+from titan.operations.observability import flush_runner_observability
 from titan.research.equities_event_screen_009 import load_pit_earnings_events
 from titan.research.pead_factor import (
     PitDataProvenanceError,
@@ -382,6 +383,36 @@ def _print_summary(
 
 
 def run_live_paper_rebalance(
+    dry_run: bool = True,
+    *,
+    adapter_factory: Optional[Callable[[str, str], Any]] = None,
+    live_prices: bool = False,
+) -> RebalanceSummary:
+    """Run one rebalance cycle, then export the safety signals it produced.
+
+    The flush is in a ``finally`` so a preflight rejection, a runtime failure, and a
+    completed cycle each leave a durable snapshot and alert spool behind; this process
+    often exits within seconds of the rejection that matters.
+    """
+    mode = "dry_run" if dry_run else "paper"
+    correlation_id = (
+        f"live-paper-{mode}-"
+        f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    )
+    outcome = "failed"
+    try:
+        summary = _run_live_paper_rebalance_body(
+            dry_run, adapter_factory=adapter_factory, live_prices=live_prices
+        )
+        outcome = "completed"
+        return summary
+    finally:
+        flush_runner_observability(
+            context=f"{mode}_{outcome}", correlation_id=correlation_id
+        )
+
+
+def _run_live_paper_rebalance_body(
     dry_run: bool = True,
     *,
     adapter_factory: Optional[Callable[[str, str], Any]] = None,

@@ -119,6 +119,7 @@ def _parse_qty(value) -> int:
     except (TypeError, ValueError):
         return 0
 from titan.operations._metrics_integration import (
+    adapter_health,
     blocked_orders_total,
     certificate_rejections,
     broker_truth_freshness_rejections,
@@ -247,6 +248,7 @@ class PaperTradingEngine:
         self._intent_counter: int = 0
         self._health_cache: Optional[tuple[float, bool]] = None
         self._health_cache_ttl = 5.0
+        self._broker_label = type(adapter).__name__ if adapter is not None else "none"
         
         # Load registry for certificate verification
         pub_key = os.environ.get("TITAN_EXEC_PUBKEY", None)
@@ -374,6 +376,24 @@ class PaperTradingEngine:
             mode_val = 1.0
         execution_mode_state.set(mode_val)
 
+    def _set_adapter_health(self, healthy: bool) -> None:
+        """Publish ``execution.adapter_health`` for the currently bound provider."""
+        adapter_health.set(1.0 if healthy else 0.0, tags={"broker": self._broker_label})
+
+    def _probe_adapter_health(self) -> bool:
+        """Live heartbeat read used at lifecycle boundaries (start, stop, status)."""
+        if self.adapter is None:
+            self._set_adapter_health(True)
+            return True
+        try:
+            health = self.adapter.heartbeat()
+            healthy = bool(health and health.connected)
+        except Exception:
+            healthy = False
+        self._health_cache = (time.monotonic(), healthy)
+        self._set_adapter_health(healthy)
+        return healthy
+
 
     def _restore_order_states(self) -> None:
         try:
@@ -497,6 +517,7 @@ class PaperTradingEngine:
                                           "state_loaded": "n/a"})
         else:
             self._session = self.adapter.authenticate()
+        self._probe_adapter_health()
         loaded = self._replay_state_from_events() or self._load_state()
         self._restore_certificate_nonces()
         self._restore_revocation_watermark()
@@ -1048,6 +1069,7 @@ class PaperTradingEngine:
                 self.adapter.heartbeat()
             except Exception:
                 pass
+        self._set_adapter_health(False)
         self._session = None
         if self.logger:
             self.logger.info("engine", "Session stopped")
@@ -1071,6 +1093,7 @@ class PaperTradingEngine:
         # so the pipeline can evaluate certificates and risk gates without
         # requiring a live broker connection.
         if self.adapter is None:
+            self._set_adapter_health(True)
             return True
         now = time.monotonic()
         if not force and self._health_cache and (now - self._health_cache[0]) < self._health_cache_ttl:
@@ -1079,11 +1102,13 @@ class PaperTradingEngine:
             health = self.adapter.heartbeat()
             healthy = bool(health and health.connected)
             self._health_cache = (now, healthy)
+            self._set_adapter_health(healthy)
             if healthy:
                 return True
             raise ConnectionError(f"Adapter heartbeat returned disconnected: {health}")
         except Exception as e:
             self._health_cache = (now, False)
+            self._set_adapter_health(False)
             if self.logger:
                 self.logger.error("engine", f"Adapter health check failed: {e}")
             if not self.risk_gate.kill_switch.blocks_routing():
@@ -2528,6 +2553,9 @@ class PaperTradingEngine:
                 health = self.adapter.heartbeat()
             except Exception:
                 pass
+            self._set_adapter_health(
+                True if self.adapter is None else bool(health and health.connected)
+            )
 
             cb_status = self.circuit_breaker.get_status()
             return EngineStatus(

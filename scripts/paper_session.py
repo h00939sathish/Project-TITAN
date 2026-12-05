@@ -13,6 +13,7 @@ Usage:
     python scripts/paper_session.py --mode broker-paper --data-file tests/fixtures/...    # Alpaca paper
 """
 import argparse
+import atexit
 import json
 import os
 import signal
@@ -63,18 +64,102 @@ from titan.research.shadow import ShadowRunner
 from titan.strategies.bridge import StrategyBridge
 from titan.operations.logging import StructuredLogger, LogSeverity
 from titan.operations._metrics_integration import (
+    compliance_policy_rejections, feed_recovery_attempts,
     get_registry, intents_evaluated, intents_rejected,
     orders_filled, orders_submitted,
 )
+from titan.operations.export import PrometheusExporter
+from titan.operations.observability import flush_runner_observability
 from titan.operations.telemetry import SystemState
-
-feed_recovery_attempts = get_registry().counter("execution.feed_recovery_attempts")
-compliance_policy_rejections = get_registry().counter(
-    "execution.compliance_policy_rejections"
-)
 
 SESSION_START = datetime.now(timezone.utc)
 RUNNING = True
+OBSERVABILITY_INTERVAL_SECONDS = 300.0
+_METRICS_EXPORTER: PrometheusExporter | None = None
+
+
+def _resolve_metrics_port(explicit: int | None = None) -> int | None:
+    """Metrics port: ``--metrics-port`` wins, then TITAN_PROMETHEUS_PORT, PROMETHEUS_PORT."""
+    for candidate in (
+        explicit,
+        os.environ.get("TITAN_PROMETHEUS_PORT", "").strip(),
+        os.environ.get("PROMETHEUS_PORT", "").strip(),
+    ):
+        if not candidate:
+            continue
+        try:
+            return int(candidate)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _flush_observability(
+    *,
+    context: str,
+    registry=None,
+    correlation_id: str | None = None,
+    directory: str | None = None,
+    alert_directory: str | None = None,
+) -> dict:
+    """Push safety signals out of process: snapshot first, then evaluated alerts.
+
+    Never raises and never changes routing state; see
+    ``titan.operations.observability.flush_runner_observability``.
+    """
+    return flush_runner_observability(
+        context=context,
+        registry=registry,
+        correlation_id=correlation_id,
+        directory=directory,
+        alert_directory=alert_directory,
+    )
+
+
+def _start_metrics_exporter(port: int | None) -> PrometheusExporter | None:
+    """Bind the loopback /metrics endpoint; a busy port degrades to file snapshots."""
+    global _METRICS_EXPORTER
+    if port is None:
+        return None
+    exporter = PrometheusExporter(get_registry())
+    try:
+        bound = exporter.start(port=port)
+    except Exception as exc:  # noqa: BLE001 - exporter is optional, session is not
+        print(f"WARNING: metrics exporter failed to start: {exc}", flush=True)
+        return None
+    _METRICS_EXPORTER = exporter
+    atexit.register(_stop_metrics_exporter)
+    print(f"Prometheus exporter on http://{exporter.host}:{bound}/metrics", flush=True)
+    return exporter
+
+
+def _stop_metrics_exporter() -> None:
+    global _METRICS_EXPORTER
+    exporter = _METRICS_EXPORTER
+    _METRICS_EXPORTER = None
+    if exporter is not None:
+        exporter.stop()
+
+
+SAFETY_SIGNAL_METRICS = (
+    "execution.adapter_health",
+    "execution.broker_truth_freshness_rejections",
+    "execution.certificate_rejections",
+    "execution.compliance_policy_rejections",
+    "execution.feed_recovery_attempts",
+    "drift_count_critical",
+    "orders_unknown",
+    "risk.kill_switch_state",
+)
+
+
+def _safety_signal_totals(registry=None) -> dict[str, float]:
+    """Aggregate the safety signals so a change can be detected between cycles."""
+    totals: dict[str, float] = {}
+    for mv in (registry if registry is not None else get_registry()).snapshot_metrics():
+        if mv.name in SAFETY_SIGNAL_METRICS:
+            totals[mv.name] = totals.get(mv.name, 0.0) + float(mv.value)
+    return totals
 
 
 def _shutdown(signum: int, frame: object) -> None:
@@ -481,7 +566,7 @@ def _merge_config(args, config: dict) -> None:
         "log_file": None, "order_size": 1, "starting_capital": "100000",
         "status_only": False, "strategy": "ma-crossover",
         "strategy_params": '{"fast":5,"slow":20}', "live_data": False,
-        "tws": False, "dashboard": None,
+        "tws": False, "dashboard": None, "metrics_port": None,
         "intraday": False, "bar_size": "5 mins",
         "data_feed": "iex",
         "order_type": "market", "limit_offset": 0.01,
@@ -711,6 +796,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--no-eod-debate",
         action="store_true",
         help="Disable automatic post-close EOD report & debate trigger in live paper modes",
+    )
+    parser.add_argument(
+        "--metrics-port", type=int, default=None, metavar="PORT",
+        help="Serve /metrics on 127.0.0.1:<port> (env: TITAN_PROMETHEUS_PORT, PROMETHEUS_PORT). "
+             "Snapshots and alerts are spooled to disk with or without it.",
     )
     return parser
 
@@ -1001,11 +1091,13 @@ def main() -> None:
         _print_status(engine, strategies)
         return
 
+    session_marker = f"paper-session-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     try:
         session = engine.start(sync_from_broker=(provider_config.broker == "alpaca"))
     except Exception as e:
         print(f"FATAL: broker authentication failed: {e}", flush=True)
         logger.error("phase_j", f"Broker auth failed: {e}")
+        _flush_observability(context="broker_auth_failed", correlation_id=session_marker)
         if log_handler:
             log_handler.close()
         sys.exit(1)
@@ -1034,6 +1126,12 @@ def main() -> None:
         _dashboard_thread.start()
         print(f"TITAN Dashboard started on http://127.0.0.1:{_port}", flush=True)
 
+    _start_metrics_exporter(_resolve_metrics_port(args.metrics_port))
+    _flush_observability(
+        context=f"session_started:{provider_config.broker}/{provider_config.data_provider}",
+        correlation_id=session_marker,
+    )
+
     # Sync position state with portfolio (after start so broker-paper positions are loaded)
     for instr in instruments:
         pos = engine.portfolio.get_position(instr)
@@ -1054,6 +1152,8 @@ def main() -> None:
     etb_symbols = _parse_etb_symbols(os.environ.get("TITAN_ETB_SYMBOLS"))
     last_reconcile = 0.0
     last_metrics_dump = 0.0
+    last_obs_flush = time.monotonic()
+    last_safety_totals = _safety_signal_totals()
     cycle_count = 0
     eod_done_dates: set[date] = set()
 
@@ -1063,6 +1163,16 @@ def main() -> None:
         now = datetime.now(timezone.utc)
 
         engine.status()
+
+        # Observability is event-driven first, periodic second: any move in a safety
+        # signal is exported immediately, otherwise the cadence bounds the blind spot.
+        safety_totals = _safety_signal_totals()
+        if safety_totals != last_safety_totals:
+            _flush_observability(context="safety_signal_change", correlation_id=session_marker)
+            last_safety_totals = safety_totals
+        elif cycle_start - last_obs_flush >= OBSERVABILITY_INTERVAL_SECONDS:
+            _flush_observability(context="periodic", correlation_id=session_marker)
+            last_obs_flush = cycle_start
 
         if args.intraday:
             # Pull the latest completed bars before processing so signals fire on
@@ -1366,6 +1476,8 @@ def main() -> None:
             print(f"Warning: failed to persist bridge state: {e}", flush=True)
 
     get_registry().dump_json()
+    _flush_observability(context="session_stopped", correlation_id=session_marker)
+    _stop_metrics_exporter()
     if log_handler:
         log_handler.close()
     print("\nPhase J session stopped.", flush=True)

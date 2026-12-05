@@ -43,6 +43,12 @@ fill_price_basis_fallbacks = _REGISTRY.counter("fill_price_basis_fallbacks")
 # 0.0 read_only/dry_run, 1.0 paper, 2.0 halted
 execution_mode_state = _REGISTRY.gauge("execution.mode_state")
 execution_fill_delta_bps = _REGISTRY.histogram("execution.fill_delta_bps")
+feed_recovery_attempts = _REGISTRY.counter("execution.feed_recovery_attempts")
+compliance_policy_rejections = _REGISTRY.counter(
+    "execution.compliance_policy_rejections"
+)
+# 1.0 adapter connected, 0.0 disconnected or unverified
+adapter_health = _REGISTRY.gauge("execution.adapter_health")
 
 # Event store health metrics
 event_store_health = _REGISTRY.gauge("event_store.health")  # 1.0 healthy, 0.0 degraded/error
@@ -88,4 +94,9 @@ trial_ledger_admitted = _REGISTRY.counter("research.trial_ledger.admitted")
 trial_ledger_rejected = _REGISTRY.counter("research.trial_ledger.rejected")
 eod_debate_runs = _REGISTRY.counter("eod_debate.runs")
 strategy_grader_grades = _REGISTRY.counter("strategy_grader.grades")
+
+# Out-of-process observability delivery metrics
+alerts_dispatched = _REGISTRY.counter("operations.alerts_dispatched")
+alert_delivery_failures = _REGISTRY.counter("operations.alert_delivery_failures")
+export_snapshot_failures = _REGISTRY.counter("operations.export_snapshot_failures")
 

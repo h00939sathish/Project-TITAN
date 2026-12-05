@@ -1,11 +1,11 @@
 # Observability
 
 > **Owner:** Reliability Engineering
-> **Status:** Active — v1.1
-> **Last Review:** 2026-11-29
+> **Status:** Active — v1.2
+> **Last Review:** 2026-12-05
 > **Decision Authority:** Reliability Owner; Risk Owner for trading safety alerts
-> **Depends On:** [SYSTEM_CONTRACTS.md](SYSTEM_CONTRACTS.md), [EXECUTION_SPEC.md](EXECUTION_SPEC.md), [RISK_POLICY.md](RISK_POLICY.md)
-> **Supersedes:** v1.0
+> **Depends On:** [SYSTEM_CONTRACTS.md](SYSTEM_CONTRACTS.md), [EXECUTION_SPEC.md](EXECUTION_SPEC.md), [RISK_POLICY.md](RISK_POLICY.md), [monitoring.md](../runbooks/monitoring.md)
+> **Supersedes:** v1.1
 > **Review Frequency:** Per production incident; quarterly otherwise
 
 ## Objective
@@ -43,6 +43,48 @@ Each production service publishes availability, latency, correctness, and freshn
 | Missing or stale PIT / broker-truth data | `data.pit_digest_valid == 0`, `data.pit_provenance_rejections > 0`, or `execution.broker_truth_freshness_rejections > 0` | Critical (page) | Verify fail-closed zero-intent outcome, validate manifest SHA-256 and data/snapshot freshness |
 | Persistent `Unknown` order / fill anomaly | `orders_unknown > 0` unresolved across reconciliation (or elevated `execution.fill_delta_bps` / `fill_price_basis_fallbacks`) | Critical (page) | Halt new submissions, reconcile broker open/fill state before any retry — never blind-resend |
 | Critical reconciliation drift, kill-switch latch, or event-store failure | `drift_count_critical > 0`, `risk.kill_switch_state` latched (`HALTED`/`TRIGGERED`), or `event_store.health == 0` / `event_store.errors > 0` | Critical (page) | Keep kill switch latched, preserve `.titan_state.db`, `.titan_india_state.json`, and `.titan_scheduler_state.json`, follow [incident.md](../runbooks/incident.md) |
+| Adapter unhealthy | `execution.adapter_health == 0.0` for any tracked broker tag (set by the provider seam in `PaperTradingEngine` on auth, heartbeat, disconnect, and stop) | Warning | Suspend new submissions, confirm the latch, re-authenticate before release |
+| Compliance policy rejection | `execution.compliance_policy_rejections > 0` | Warning | Review rejected intents and the policy version; never relax the policy to obtain a fill |
+| Feed recovery churn | `execution.feed_recovery_attempts > 0` | Informational | Inspect provider feed health; escalate on repeat recovery inside one session |
+| Runner preflight blocked | `execution.paper_runner_preflight_rejections > 0` | Critical (page) | Treat the cycle as not run; resolve the reason code before re-triggering |
+
+## Out-of-process export and alert delivery
+
+Registry state is process-local, so every runner must hand its evidence to durable storage
+before it exits. Three components make that happen (full procedure, scrape configuration, and
+the per-rule ownership matrix are in [monitoring.md](../runbooks/monitoring.md)):
+
+- `src/titan/operations/export.py` — `PrometheusExporter` binds `127.0.0.1` by default
+  (`PROMETHEUS_HOST` overrides; port from `--metrics-port`, `TITAN_PROMETHEUS_PORT`, or
+  `PROMETHEUS_PORT`) and serves `/metrics` plus `/health`. `export_prometheus_file` and
+  `export_metrics_snapshot` write `.prom` and `.json` snapshots atomically to
+  `logs/metrics/` (`TITAN_METRICS_DIR`), preserving tag keys such as `reason`, `reason_code`,
+  `provider`, and `broker`.
+- `src/titan/operations/alerts.py` — `evaluate_operational_alerts` applies `ALERT_RULES` and
+  returns `OperationalAlert` records that carry `owner`, `runbook`, `severity`,
+  `timestamp_utc`, and `correlation_id`; `dispatch_operational_alerts` appends them to
+  `logs/alerts/alerts-YYYYMMDD.jsonl` and, only when configured, POSTs an envelope to a
+  loopback webhook (`TITAN_ALERT_WEBHOOK_URL`, with non-loopback targets requiring an explicit
+  `TITAN_ALERT_ALLOW_REMOTE_WEBHOOK`).
+- `src/titan/operations/observability.py` — `flush_runner_observability(context=...)` is the
+  single call the runners make: snapshot first, then evaluate and dispatch. It counts any
+  delivery problem through `operations.alert_delivery_failures{channel,reason}` and never
+  raises.
+
+`scripts/paper_session.py` flushes on session start, on any change in a safety signal, on
+cadence, and on shutdown (exporter stopped cleanly). `scripts/run_live_paper_session.py`
+flushes after every rebalance including preflight and runtime failures, so
+`execution.paper_runner_preflight_rejections`, `data.pit_provenance_rejections`, and
+`execution.broker_truth_freshness_rejections` survive a short-lived process exit.
+`scripts/schedule_alpaca_rebalance.py` flushes after each tick with the skip/duplicate/
+execution metrics.
+
+Delivery failure never changes trading state: observability has no broker, order, risk-override,
+or kill-switch authority, and a fail-closed halt stays halted when the alert channel is down.
+`ALERT_RULES` coverage today omits `SCHEDULER_CLOCK_UNAVAILABLE`, `SCHEDULER_CLOCK_STALE`, and
+`SCHEDULER_LEDGER_CORRUPT` (metric-only visibility), and `closed_market_run` is coded WARNING
+while this table's policy text says Critical — both gaps are tracked in
+[monitoring.md](../runbooks/monitoring.md#known-coverage-gaps) pending Risk Owner ratification.
 
 ## Incident response
 

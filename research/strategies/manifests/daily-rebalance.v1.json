@@ -5,7 +5,7 @@
   "files": [
     {
       "path": "scripts/run_live_paper_session.py",
-      "sha256": "4550e638b400793b3dc0fa945643847ac6af6deb2515dd212992a24fb752c930"
+      "sha256": "03bdc33b4b2f40b361aed95c59c0814fd04cf8de3e05d404e857afb92a3ff155"
     },
     {
       "path": "src/titan/data/equities_universe.py",
@@ -32,5 +32,5 @@
       "sha256": "8c43a33a8d901f389b11a67ba9b69167d8442dc8305dac116e247485ece6a570"
     }
   ],
-  "package_digest": "c08d018f94d0de2847527bcf7a84c777d0b6b9d362a96ebdcecea96b25d27cfd"
+  "package_digest": "6be00de9b88a862c09b373f45ee78858eaaf306329d29326edcac88f9e284a36"
 }

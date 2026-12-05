@@ -35,6 +35,7 @@ from titan.operations._metrics_integration import (
     scheduler_cycle_executions,
     scheduler_cycle_skips,
 )
+from titan.operations.observability import flush_runner_observability
 
 _NY_TZ = ZoneInfo("America/New_York")
 _TERMINAL_OR_ACTIVE_STATUSES = ("completed", "in_flight", "halted_on_error")
@@ -448,7 +449,28 @@ def _wall_iso(wall_clock: Callable[[], datetime]) -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def run_scheduler_cycle(
+def run_scheduler_cycle(**kwargs: Any) -> SchedulerCycleResult:
+    """Evaluate one scheduler cycle and export its safety signals out of process.
+
+    Skip, wait, duplicate, executed, and failing ticks all leave the same durable
+    snapshot/alert pair, so a scheduler that exits on an error cannot lose the evidence
+    that explains why it stopped.
+    """
+    outcome = "failed"
+    try:
+        result = _run_scheduler_cycle_body(**kwargs)
+        outcome = "skipped" if result.skipped else "executed"
+        return result
+    finally:
+        flush_runner_observability(
+            context=f"scheduler_{outcome}",
+            correlation_id=(
+                f"scheduler-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+            ),
+        )
+
+
+def _run_scheduler_cycle_body(
     *,
     target_hour_et: int = 10,
     target_minute_et: int = 30,

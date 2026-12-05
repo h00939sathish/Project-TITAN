@@ -132,8 +132,9 @@ releases it automatically. Review
 `execution.certificate_rejections`,
 `execution.broker_truth_freshness_rejections`, and
 `execution.paper_runner_preflight_rejections`; the current registry is
-process-local, so an operator deployment must export/scrape these metrics for
-alerting. Any such rejection blocks routing.
+process-local, so the session flushes these signals to durable artifacts on the way out and
+can serve them over loopback HTTP — see
+[monitoring.md](monitoring.md#durable-snapshots). Any such rejection blocks routing.
 
 ### Unified provider switching & live prices (ADR-045, proposed)
 
@@ -324,7 +325,9 @@ python scripts/start_dashboard.py
 
 ## Operational Metrics & Alert Thresholds
 
-Monitor and export/scrape the following Task 6 signals (see `docs/reference/OBSERVABILITY.md`):
+Monitor the following Task 6 signals (rule semantics in
+[`docs/reference/OBSERVABILITY.md`](../reference/OBSERVABILITY.md), delivery and ownership in
+[monitoring.md](monitoring.md)):
 
 - `execution.mode_state` — active mode (`DRY_RUN` vs `LIVE_PAPER` vs `HALTED`)
 - `intents_rejected` / `blocked_orders_total` / `execution.certificate_rejections` — risk, governance, and certificate rejections
@@ -335,7 +338,36 @@ Monitor and export/scrape the following Task 6 signals (see `docs/reference/OBSE
 - `event_store.health` / `event_store.errors` — durable SQLite event-store availability and write/read errors
 - `drift_count_warning` / `drift_count_critical` / `last_reconciliation_age_seconds` — position/cash reconciliation drift and recency
 - `risk.kill_switch_state` / `kill_switch_triggered` — persistent kill-switch latch state and trigger events
+- `execution.adapter_health` (per `broker` tag) — provider seam health on startup/auth, heartbeat, disconnect, and stop
+- `execution.compliance_policy_rejections` (per `reason`) / `execution.feed_recovery_attempts` (per `provider`) — compliance-gate rejections and feed reconnect attempts
 - `dashboard.blocked_control_attempts` — rejected `/api/control/*` mutation attempts
+
+### How these signals leave the process
+
+The registry is in-process; the session now pushes its contents out on its own (full matrix and
+configuration: [monitoring.md](monitoring.md)):
+
+```bash
+python scripts/paper_session.py --mode simulation --metrics-port 9411
+curl -s http://127.0.0.1:9411/metrics | grep -E "^(risk.kill_switch_state|execution.adapter_health)"
+curl -s http://127.0.0.1:9411/health
+```
+
+- The exporter binds `127.0.0.1` only, starts solely when `--metrics-port` (or
+  `TITAN_PROMETHEUS_PORT` / `PROMETHEUS_PORT`) is set, and is stopped in the session teardown.
+  A port clash degrades to file snapshots and never halts or resumes trading.
+- Each flush writes `logs/metrics/metrics-<UTC>.prom` + `.json` atomically and appends fired
+  rules to `logs/alerts/alerts-<YYYYMMDD>.jsonl`; redirect both with `TITAN_METRICS_DIR` /
+  `TITAN_ALERT_DIR`.
+- Flushes happen at session start, whenever a safety signal moves, every 300 s
+  (`OBSERVABILITY_INTERVAL_SECONDS`), and at shutdown. Every record carries the session's
+  `correlation_id` (`paper-session-<UTC>`).
+- Optional local webhook: `TITAN_ALERT_WEBHOOK_URL` (loopback unless
+  `TITAN_ALERT_ALLOW_REMOTE_WEBHOOK` is set). Delivery failures are counted through
+  `operations.alert_delivery_failures{channel,reason}` and never alter a fail-closed halt.
+
+`run_live_paper_rebalance()` and `run_scheduler_cycle()` flush the same way when they exit or
+fail, so a short-lived rebalance still leaves its preflight and freshness rejections on disk.
 
 **Mandatory alert triggers (page / contain immediately):**
 
