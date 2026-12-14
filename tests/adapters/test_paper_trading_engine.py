@@ -819,3 +819,63 @@ class TestPaperTradingEngineStatePersistence:
             assert oid in engine2.order_states
             assert engine2.order_states[oid].current == expected, \
                 f"Order {oid}: expected {expected}, got {engine2.order_states[oid].current}"
+
+    def test_fill_fees_debited_from_cash_and_replayed_on_restart(self, tmp_path):
+        """Configured commission/spread fees must debit portfolio cash and survive restart."""
+        state_file = tmp_path / "fee_state.json"
+        config = _default_config()
+        config.state_path = str(state_file)
+        config.commission_bps = "10"
+        config.spread_bps = "0"
+
+        engine = PaperTradingEngine(config, SimulatedAdapter())
+        initialize_fresh(engine)
+        engine.start()
+        engine.register_instrument(
+            Instrument(InstrumentId("AAPL", "STOCK"), "0.01", 1, "1.0", ContractType.Stock, "USD", 2)
+        )
+        engine.submit_intent(_make_intent(instrument="AAPL", quantity="100", price="150"))
+        # Notional = 15,000; 10 bps = $15 fee -> cash = 100,000 - 15,000 - 15 = 84,985
+        assert float(engine.portfolio.get_cash_balance().amount) == pytest.approx(84985.0)
+        assert float(engine.portfolio.total_fees.amount) == pytest.approx(15.0)
+        assert float(engine.portfolio.get_realized_pnl().amount) == pytest.approx(-15.0)
+        engine._event_store.close()
+
+        engine2 = PaperTradingEngine(config, SimulatedAdapter())
+        engine2.start(sync_from_broker=False)
+        assert float(engine2.portfolio.get_cash_balance().amount) == pytest.approx(84985.0)
+        assert float(engine2.portfolio.total_fees.amount) == pytest.approx(15.0)
+
+    def test_core_fractional_crypto_apply_and_reconcile(self):
+        """Rust PortfolioEngine and ReconciliationEngine support fractional Decimal crypto quantities via PyO3."""
+        from decimal import Decimal
+        from titan._core import BrokerPosition, Quantity, ReconciliationDriftSeverity, ReconciliationEngine
+
+        portfolio = PortfolioEngine("USD", Money("10000", "USD"))
+        portfolio.apply_decimal_fill(
+            "BTC/USD",
+            "buy",
+            Quantity("0.025"),
+            Money("60000", "USD"),
+            fees=Money("3.75", "USD"),
+        )
+        pos = portfolio.get_position("BTC/USD")
+        assert pos.quantity_str == "0.025"
+        assert pos.exact_quantity.value == "0.025"
+        assert Decimal(portfolio.get_cash_balance().amount) == Decimal("8496.25")
+
+        re = ReconciliationEngine()
+        synced = re.compare(
+            portfolio,
+            [BrokerPosition.fractional("BTC/USD", "LONG", "0.025")],
+            Money("8496.250", "USD"),
+        )
+        assert synced.severity == ReconciliationDriftSeverity.InSync
+
+        drifted = re.compare(
+            portfolio,
+            [BrokerPosition.fractional("BTC/USD", "LONG", "0.020")],
+            Money("8496.250", "USD"),
+        )
+        assert drifted.severity == ReconciliationDriftSeverity.Critical
+        assert drifted.position_drifts[0].quantity_drift_str == "0.005"

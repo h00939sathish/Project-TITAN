@@ -19,7 +19,7 @@ import json
 import math
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -40,19 +40,26 @@ from titan._core import (
     RiskConfig,
 )
 from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
+from titan.data.alpaca_feed import AlpacaDataFeed
 from titan.data.equities_universe import EquitiesUniverseManifest, build_equities_universe
-from titan.execution import PaperConfig, PaperTradingEngine, create_broker_paper_adapter
+from titan.execution import PaperConfig, PaperTradingEngine
+from titan.execution.provider_factory import build_execution_providers
 from titan.operations._metrics_integration import (
     broker_truth_freshness_rejections,
     paper_runner_preflight_rejections,
     pit_provenance_rejections,
 )
 from titan.operations.daily_rebalance import DailyRebalanceOrchestrator, RebalanceSummary
+from titan.operations.observability import flush_runner_observability
 from titan.research.equities_event_screen_009 import load_pit_earnings_events
 from titan.research.pead_factor import (
     PitDataProvenanceError,
     verify_pit_earnings_provenance,
     verify_pit_file_digest,
+)
+from titan.research.promotion_certificate import (
+    CertificateRevocationError,
+    PromotionCertificateRegistry,
 )
 from titan.strategies.package_manifest import StrategyPackageManifest
 
@@ -62,6 +69,7 @@ CACHE_DIR = _REPO_ROOT / "research_data" / "intraday_5m"
 DAILY_REBALANCE_PACKAGE_MANIFEST_PATH = (
     _REPO_ROOT / "research" / "strategies" / "manifests" / "daily-rebalance.v1.json"
 )
+LIVE_PRICE_MAX_STALENESS_SECONDS = 900.0
 _REQUIRED_PACKAGE_PATHS = (
     "scripts/run_live_paper_session.py",
     "src/titan/data/equities_universe.py",
@@ -129,32 +137,64 @@ def _daily_rebalance_certificate_refs() -> Optional[dict[tuple[str, str], str]]:
     return normalized
 
 
-def _parse_broker_truth_max_age() -> float:
-    raw = os.environ.get("TITAN_BROKER_TRUTH_MAX_AGE_SECONDS")
+def _parse_required_positive_float_env(
+    env_var: str, missing_code: str, invalid_code: str
+) -> float:
+    raw = os.environ.get(env_var)
     if raw is None or not raw.strip():
-        paper_runner_preflight_rejections.inc(
-            tags={"reason_code": "MISSING_BROKER_TRUTH_MAX_AGE"}
-        )
+        paper_runner_preflight_rejections.inc(tags={"reason_code": missing_code})
         raise RuntimeError(
-            "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS must be explicitly configured to a positive finite value"
+            f"{env_var} must be explicitly configured to a positive finite value"
         )
     try:
         value = float(raw)
     except ValueError as exc:
-        paper_runner_preflight_rejections.inc(
-            tags={"reason_code": "INVALID_BROKER_TRUTH_MAX_AGE"}
-        )
-        raise RuntimeError(
-            "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS must be a positive finite number"
-        ) from exc
+        paper_runner_preflight_rejections.inc(tags={"reason_code": invalid_code})
+        raise RuntimeError(f"{env_var} must be a positive finite number") from exc
     if not math.isfinite(value) or value <= 0:
+        paper_runner_preflight_rejections.inc(tags={"reason_code": invalid_code})
+        raise RuntimeError(f"{env_var} must be a positive finite number")
+    return value
+
+
+def _parse_broker_truth_max_age() -> float:
+    return _parse_required_positive_float_env(
+        "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS",
+        "MISSING_BROKER_TRUTH_MAX_AGE",
+        "INVALID_BROKER_TRUTH_MAX_AGE",
+    )
+
+
+def _parse_revocation_config() -> tuple[str, str, float]:
+    revocation_list_path = os.environ.get("TITAN_EXEC_REVOCATION_PATH", "").strip()
+    if not revocation_list_path:
         paper_runner_preflight_rejections.inc(
-            tags={"reason_code": "INVALID_BROKER_TRUTH_MAX_AGE"}
+            tags={"reason_code": "MISSING_REVOCATION_SOURCE"}
         )
         raise RuntimeError(
-            "TITAN_BROKER_TRUTH_MAX_AGE_SECONDS must be a positive finite number"
+            "MISSING_REVOCATION_SOURCE: TITAN_EXEC_REVOCATION_PATH must be configured"
         )
-    return value
+    revocation_pubkey_hex = os.environ.get("TITAN_EXEC_REVOCATION_PUBKEY", "").strip()
+    if not revocation_pubkey_hex:
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "MISSING_REVOCATION_PUBKEY"}
+        )
+        raise RuntimeError(
+            "MISSING_REVOCATION_PUBKEY: TITAN_EXEC_REVOCATION_PUBKEY must be configured"
+        )
+    if PromotionCertificateRegistry._parse_public_key(revocation_pubkey_hex) is None:
+        paper_runner_preflight_rejections.inc(
+            tags={"reason_code": "INVALID_REVOCATION_PUBKEY"}
+        )
+        raise RuntimeError(
+            "INVALID_REVOCATION_PUBKEY: TITAN_EXEC_REVOCATION_PUBKEY must be a valid 32-byte Ed25519 hex key"
+        )
+    revocation_max_age_seconds = _parse_required_positive_float_env(
+        "TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS",
+        "MISSING_REVOCATION_MAX_AGE",
+        "INVALID_REVOCATION_MAX_AGE",
+    )
+    return revocation_list_path, revocation_pubkey_hex, revocation_max_age_seconds
 
 
 def _parse_etb_symbols(raw: Optional[str]) -> tuple[str, ...]:
@@ -227,7 +267,51 @@ def _configured_account_id() -> str:
     return os.environ.get("TITAN_ACCOUNT_ID", "").strip() or "paper-1"
 
 
-def _load_universe_prices(manifest: EquitiesUniverseManifest) -> tuple[Any, pd.DataFrame, dict[str, float]]:
+def _refresh_current_prices_from_iex(
+    symbols: list[str],
+    *,
+    max_staleness_seconds: float = LIVE_PRICE_MAX_STALENESS_SECONDS,
+) -> dict[str, float]:
+    """Latest IEX close per symbol; fail closed on uncovered or stale bars (ADR-045)."""
+    feed = AlpacaDataFeed(paper=True, data_feed="iex")
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(days=1)
+    refreshed: dict[str, float] = {}
+    uncovered: list[str] = []
+    stale: list[str] = []
+    for sym in symbols:
+        bars = feed.fetch_intraday_bars(
+            sym, start=start, end=now, timeframe_minutes=5, limit=1000
+        )
+        if not bars:
+            uncovered.append(sym)
+            continue
+        try:
+            ts = datetime.fromisoformat(str(bars[-1].timestamp).replace("Z", "+00:00"))
+        except ValueError:
+            uncovered.append(sym)
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if (now - ts.astimezone(timezone.utc)).total_seconds() > max_staleness_seconds:
+            stale.append(sym)
+            continue
+        refreshed[sym] = round(float(bars[-1].close), 2)
+    if uncovered:
+        raise RuntimeError(
+            f"live_prices_uncovered: no fresh IEX bar for {', '.join(uncovered)}"
+        )
+    if stale:
+        raise RuntimeError(
+            f"live_prices_stale: last IEX bar older than {max_staleness_seconds:.0f}s "
+            f"for {', '.join(stale)}"
+        )
+    return refreshed
+
+
+def _load_universe_prices(
+    manifest: EquitiesUniverseManifest, *, live_prices: bool = False
+) -> tuple[Any, pd.DataFrame, dict[str, float]]:
     events_df = load_pit_earnings_events(EVENTS_PATH)
     series_map = {}
     for sym in manifest.universe:
@@ -244,6 +328,8 @@ def _load_universe_prices(manifest: EquitiesUniverseManifest) -> tuple[Any, pd.D
     current_prices = {
         sym: round(float(prices_df[sym].iloc[-1]), 2) for sym in prices_df.columns
     }
+    if live_prices:
+        current_prices = _refresh_current_prices_from_iex(list(current_prices))
     return events_df, prices_df, current_prices
 
 
@@ -300,6 +386,37 @@ def run_live_paper_rebalance(
     dry_run: bool = True,
     *,
     adapter_factory: Optional[Callable[[str, str], Any]] = None,
+    live_prices: bool = False,
+) -> RebalanceSummary:
+    """Run one rebalance cycle, then export the safety signals it produced.
+
+    The flush is in a ``finally`` so a preflight rejection, a runtime failure, and a
+    completed cycle each leave a durable snapshot and alert spool behind; this process
+    often exits within seconds of the rejection that matters.
+    """
+    mode = "dry_run" if dry_run else "paper"
+    correlation_id = (
+        f"live-paper-{mode}-"
+        f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    )
+    outcome = "failed"
+    try:
+        summary = _run_live_paper_rebalance_body(
+            dry_run, adapter_factory=adapter_factory, live_prices=live_prices
+        )
+        outcome = "completed"
+        return summary
+    finally:
+        flush_runner_observability(
+            context=f"{mode}_{outcome}", correlation_id=correlation_id
+        )
+
+
+def _run_live_paper_rebalance_body(
+    dry_run: bool = True,
+    *,
+    adapter_factory: Optional[Callable[[str, str], Any]] = None,
+    live_prices: bool = False,
 ) -> RebalanceSummary:
     load_dotenv()
 
@@ -316,7 +433,9 @@ def run_live_paper_rebalance(
                 max_stale_trading_days=max_pit_stale,
                 reference_date=reference_date,
             )
-            events_df, prices_df, current_prices = _load_universe_prices(manifest)
+            events_df, prices_df, current_prices = _load_universe_prices(
+                manifest, live_prices=live_prices
+            )
             if events_df is None:
                 events_df = verified_events
         except PitDataProvenanceError as exc:
@@ -380,6 +499,21 @@ def run_live_paper_rebalance(
         raise ValueError("Paper mode requires a non-empty durable state_path (TITAN_STATE_PATH)")
 
     max_age_seconds = _parse_broker_truth_max_age()
+    (
+        revocation_list_path,
+        revocation_pubkey_hex,
+        revocation_max_age_seconds,
+    ) = _parse_revocation_config()
+    try:
+        PromotionCertificateRegistry(
+            revocation_list_path=revocation_list_path,
+            revocation_public_key_hex=revocation_pubkey_hex,
+            revocation_max_age_seconds=revocation_max_age_seconds,
+            require_revocation_source=True,
+        ).verify_revocation_list()
+    except CertificateRevocationError as exc:
+        paper_runner_preflight_rejections.inc(tags={"reason_code": exc.reason_code})
+        raise RuntimeError(f"{exc.reason_code}: {exc}") from exc
     gross_exposure_override = _parse_max_gross_exposure_override()
     package_digest = resolve_daily_rebalance_package_digest()
     certificate_refs = _daily_rebalance_certificate_refs()
@@ -399,10 +533,18 @@ def run_live_paper_rebalance(
 
     api_key = os.environ.get("APCA_API_KEY_ID", "")
     secret_key = os.environ.get("APCA_API_SECRET_KEY", "")
-    adapter = (
-        adapter_factory(api_key, secret_key)
-        if adapter_factory is not None
-        else create_broker_paper_adapter()
+    # Provider construction is centralized in build_execution_providers, which also
+    # resolves the Alpaca compliance policy. The 2-arg (api_key, secret_key) test
+    # seam is preserved by wrapping it behind the factory's 1-arg adapter_factory.
+    adapter, _, compliance_policy, _ = build_execution_providers(
+        broker="alpaca",
+        data_provider="replay",
+        feed_factory=None,
+        adapter_factory=(
+            (lambda _b: adapter_factory(api_key, secret_key))
+            if adapter_factory is not None
+            else None
+        ),
     )
 
     initial_gross = str(gross_exposure_override or Decimal("100000"))
@@ -425,6 +567,10 @@ def run_live_paper_rebalance(
         account_id=account_id,
         state_path=state_path,
         broker_truth_max_age_seconds=max_age_seconds,
+        revocation_list_path=revocation_list_path,
+        revocation_public_key_hex=revocation_pubkey_hex,
+        revocation_max_age_seconds=revocation_max_age_seconds,
+        require_revocation_source=True,
     )
     engine = PaperTradingEngine(paper_config, adapter)
 
@@ -453,7 +599,9 @@ def run_live_paper_rebalance(
             paper_runner_preflight_rejections.inc(tags={"reason_code": "TRADING_STATE_HALTED"})
             raise RuntimeError("Risk state is halted; trading state is not active")
 
-        events_df, prices_df, current_prices = _load_universe_prices(manifest)
+        events_df, prices_df, current_prices = _load_universe_prices(
+            manifest, live_prices=live_prices
+        )
         for symbol in prices_df.columns:
             engine.register_instrument(
                 Instrument(
@@ -493,6 +641,7 @@ def run_live_paper_rebalance(
             account_id=account_id,
             strategy_package_digest=package_digest,
             certificate_refs=certificate_refs,
+            compliance_gate=compliance_policy,
         )
         summary = orchestrator.execute_daily_cycle(
             prices_df=prices_df,
@@ -522,4 +671,6 @@ def run_live_paper_rebalance(
 
 if __name__ == "__main__":
     dry_run = "--live" not in sys.argv
-    run_live_paper_rebalance(dry_run=dry_run)
+    # ADR-045: live prices are an opt-in data refresh, never an execution switch.
+    live_prices = "--live-prices" in sys.argv
+    run_live_paper_rebalance(dry_run=dry_run, live_prices=live_prices)

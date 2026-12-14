@@ -5,12 +5,24 @@ from datetime import datetime, timedelta, timezone, date
 from dataclasses import dataclass
 from typing import Optional
 
+from alpaca.data.enums import DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
 from titan.data.approved import DataSourceError
 from titan.data.normalize import ALLOWED_SYMBOLS
+
+
+def _resolve_data_feed(data_feed: Optional[str]) -> Optional[DataFeed]:
+    if data_feed is None or not data_feed.strip():
+        return None
+    norm = data_feed.strip().lower()
+    if norm == "iex":
+        return DataFeed.IEX
+    if norm == "sip":
+        return DataFeed.SIP
+    raise DataSourceError(f"data_feed must be 'iex' or 'sip', got {data_feed!r}")
 
 
 @dataclass
@@ -43,7 +55,7 @@ class AlpacaDataFeed:
     is determined by the ``paper`` flag.
     """
 
-    def __init__(self, paper: bool = True):
+    def __init__(self, paper: bool = True, data_feed: Optional[str] = None):
         api_key = os.environ.get("APCA_API_KEY_ID", "")
         secret_key = os.environ.get("APCA_API_SECRET_KEY", "")
         if not api_key or not secret_key:
@@ -52,6 +64,7 @@ class AlpacaDataFeed:
                 "Set APCA_API_KEY_ID and APCA_API_SECRET_KEY."
             )
         self._client = StockHistoricalDataClient(api_key, secret_key, raw_data=False)
+        self._data_feed = _resolve_data_feed(data_feed)
 
     def fetch_daily_bars(
         self,
@@ -76,6 +89,7 @@ class AlpacaDataFeed:
             end=end,
             limit=limit,
             adjustment="all",
+            feed=self._data_feed,
         )
         bar_set = self._client.get_stock_bars(req)
         raw = bar_set.data.get(symbol, [])
@@ -120,6 +134,7 @@ class AlpacaDataFeed:
             end=end,
             limit=limit,
             adjustment="all",
+            feed=self._data_feed,
         )
         bar_set = self._client.get_stock_bars(req)
         raw = bar_set.data.get(symbol, [])

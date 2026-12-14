@@ -1415,3 +1415,513 @@ def test_broker_submit_exception_is_flagged_ambiguous_and_not_resent(
     assert adapter.placements == 1
     engine.stop()
 
+
+def _make_revocation_engine_setup(tmp_path, monkeypatch, *, rev_path=None, rev_pub_hex=None, max_age=3600.0):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from tests.fixtures.session_init import initialize_fresh
+    from titan._core import ContractType, Instrument
+    from titan.execution._broker_types import (
+        AdapterSessionState,
+        BrokerOrderAcknowledgement,
+        BrokerOrderId,
+    )
+    from titan.research.promotion_certificate import (
+        create_signed_certificate,
+        execution_scope_parameters,
+    )
+
+    class RecordingPaperAdapter:
+        def __init__(self):
+            self.submissions = []
+            self._order_num = 0
+
+        def authenticate(self):
+            return SimpleNamespace(
+                session_id=str(uuid.uuid4()),
+                state=AdapterSessionState.DISCONNECTED,
+                created_at=datetime.now(timezone.utc).isoformat(),
+            )
+
+        def place_order(self, intent):
+            self.submissions.append(intent)
+            self._order_num += 1
+            return BrokerOrderAcknowledgement(
+                broker_order_id=BrokerOrderId(f"brk-{self._order_num}"),
+                accepted=True,
+            )
+
+        def heartbeat(self):
+            return SimpleNamespace(connected=True)
+
+        def positions(self, account_id):
+            return SimpleNamespace(positions=[])
+
+        def holdings(self, account_id):
+            return SimpleNamespace(cash=Money("100000", "USD"))
+
+        def query_order(self, order_id):
+            return None
+
+        def save_order_count_state(self):
+            return {"count": len(self.submissions), "last_client_order_id": ""}
+
+    cert_priv = ed25519.Ed25519PrivateKey.generate()
+    rev_priv = ed25519.Ed25519PrivateKey.generate()
+    monkeypatch.setenv("TITAN_EXEC_PUBKEY", cert_priv.public_key().public_bytes_raw().hex())
+
+    state_path = tmp_path / "revocation_state.json"
+    adapter = RecordingPaperAdapter()
+    cfg = PaperConfig(
+        risk_config=RiskConfig(
+            ["AAPL"],
+            Money("50000", "USD"),
+            1000,
+            5000,
+            Money("100000", "USD"),
+            0.10,
+            Money("5000", "USD"),
+            5000,
+            100,
+        ),
+        currency="USD",
+        starting_capital="100000",
+        account_id="paper-1",
+        state_path=str(state_path),
+        revocation_list_path=str(rev_path) if rev_path is not None else None,
+        revocation_public_key_hex=(
+            rev_pub_hex
+            if rev_pub_hex is not None
+            else rev_priv.public_key().public_bytes_raw().hex()
+        ),
+        revocation_max_age_seconds=max_age,
+        require_revocation_source=True,
+    )
+    engine = PaperTradingEngine(cfg, adapter)
+    engine.register_instrument(
+        Instrument(InstrumentId("AAPL", "STOCK"), "0.01", 1, "1.0", ContractType.Stock, "USD", 2)
+    )
+    initialize_fresh(engine)
+    engine.start(sync_from_broker=False)
+
+    pkg_digest = hashlib.sha256(b"pkg-v1").hexdigest()
+
+    def build_intent(*, strategy_id="strat-rev-test", nonce="nonce-1", digest=pkg_digest):
+        cert = create_signed_certificate(
+            cert_priv,
+            strategy_id,
+            (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
+            content_digest=digest,
+            parameters=execution_scope_parameters(
+                instrument="AAPL",
+                side="BUY",
+                max_quantity=100,
+                account="paper-1",
+                order_types=["LIMIT"],
+            ),
+            nonce=nonce,
+        )
+        intent = TradeIntent(
+            strategy_id=strategy_id,
+            strategy_package_digest=digest,
+            account_id="paper-1",
+            instrument_id="AAPL",
+            side="BUY",
+            quantity="10",
+            order_type="LIMIT",
+            time_in_force="DAY",
+            risk_profile_version="1.0",
+            market_data_timestamp=datetime.now(timezone.utc).isoformat(),
+            price="150.00",
+            certificate_ref=json.dumps(cert.__dict__),
+        )
+        return cert, intent
+
+    return engine, adapter, cert_priv, rev_priv, cfg, build_intent
+
+
+@pytest.mark.parametrize(
+    "match_axis",
+    ["certificate_digest", "nonce", "content_digest", "strategy_id"],
+)
+def test_revoked_certificate_rejected_across_all_match_axes(tmp_path, monkeypatch, match_axis):
+    from datetime import timedelta
+    from titan.operations._metrics_integration import get_registry
+    from titan.research.promotion_certificate import (
+        CertificateRevocationError,
+        certificate_digest,
+        create_signed_revocation_list,
+    )
+
+    rev_file = tmp_path / "revocations.json"
+    engine, adapter, _, rev_priv, _, build_intent = _make_revocation_engine_setup(
+        tmp_path, monkeypatch, rev_path=rev_file
+    )
+    try:
+        cert, intent = build_intent(nonce=f"nonce-{match_axis}")
+        now = datetime.now(timezone.utc)
+        kwargs = {
+            "sequence": 1,
+            "issued_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
+        }
+        if match_axis == "certificate_digest":
+            kwargs["revoked_certificate_digests"] = (certificate_digest(cert),)
+        elif match_axis == "nonce":
+            kwargs["revoked_nonces"] = (cert.nonce,)
+        elif match_axis == "content_digest":
+            kwargs["revoked_content_digests"] = (cert.content_digest,)
+        elif match_axis == "strategy_id":
+            kwargs["revoked_strategy_ids"] = (cert.strategy_id,)
+
+        rev_list = create_signed_revocation_list(rev_priv, **kwargs)
+        rev_file.write_text(rev_list.to_json(), encoding="utf-8")
+
+        corr_id = str(uuid.uuid4())
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent, correlation_id=corr_id)
+
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOKED"
+        assert adapter.submissions == []
+
+        rejected_events = engine._event_store.replay_by_type("CertificateRejected")
+        assert len(rejected_events) == 1
+        assert json.loads(rejected_events[0].payload)["reason_code"] == "CERTIFICATE_REVOKED"
+
+        assert any(
+            m.name == "execution.certificate_rejections"
+            and m.tags == {"reason_code": "CERTIFICATE_REVOKED"}
+            for m in get_registry().snapshot_metrics()
+        )
+    finally:
+        engine.stop()
+
+
+def test_revocation_unavailable_invalid_and_stale_fail_closed(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from titan.research.promotion_certificate import (
+        CertificateRevocationError,
+        create_signed_revocation_list,
+    )
+
+    # 1. Missing revocation file -> CERTIFICATE_REVOCATION_UNAVAILABLE
+    missing_path = tmp_path / "missing_rev.json"
+    engine, adapter, _, rev_priv, _, build_intent = _make_revocation_engine_setup(
+        tmp_path, monkeypatch, rev_path=missing_path, max_age=30.0
+    )
+    try:
+        _, intent = build_intent(nonce="n-missing")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_UNAVAILABLE"
+
+        # 2. Tampered / forged / unknown-field / future-dated -> CERTIFICATE_REVOCATION_INVALID
+        now = datetime.now(timezone.utc)
+        valid_rev = create_signed_revocation_list(
+            rev_priv,
+            sequence=1,
+            issued_at=(now - timedelta(seconds=5)).isoformat(),
+            expires_at=(now + timedelta(hours=1)).isoformat(),
+        )
+        tampered = valid_rev.to_dict()
+        tampered["sequence"] = 2
+        missing_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_INVALID"
+
+        forged = create_signed_revocation_list(
+            ed25519.Ed25519PrivateKey.generate(),
+            sequence=1,
+            issued_at=(now - timedelta(seconds=5)).isoformat(),
+            expires_at=(now + timedelta(hours=1)).isoformat(),
+        )
+        missing_path.write_text(forged.to_json(), encoding="utf-8")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_INVALID"
+
+        with_unknown = valid_rev.to_dict()
+        with_unknown["unexpected"] = "field"
+        missing_path.write_text(json.dumps(with_unknown), encoding="utf-8")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_INVALID"
+
+        future_rev = create_signed_revocation_list(
+            rev_priv,
+            sequence=1,
+            issued_at=(now + timedelta(seconds=30)).isoformat(),
+            expires_at=(now + timedelta(hours=1)).isoformat(),
+        )
+        missing_path.write_text(future_rev.to_json(), encoding="utf-8")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_INVALID"
+
+        # 3. Expired list -> CERTIFICATE_REVOCATION_STALE
+        expired_rev = create_signed_revocation_list(
+            rev_priv,
+            sequence=1,
+            issued_at=(now - timedelta(seconds=20)).isoformat(),
+            expires_at=(now - timedelta(seconds=5)).isoformat(),
+        )
+        missing_path.write_text(expired_rev.to_json(), encoding="utf-8")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_STALE"
+
+        # 4. Exceeded max age -> CERTIFICATE_REVOCATION_STALE
+        old_rev = create_signed_revocation_list(
+            rev_priv,
+            sequence=1,
+            issued_at=(now - timedelta(seconds=120)).isoformat(),
+            expires_at=(now + timedelta(hours=1)).isoformat(),
+        )
+        missing_path.write_text(old_rev.to_json(), encoding="utf-8")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_STALE"
+
+        assert adapter.submissions == []
+        reasons = [
+            json.loads(ev.payload)["reason_code"]
+            for ev in engine._event_store.replay_by_type("CertificateRejected")
+        ]
+        assert reasons == [
+            "CERTIFICATE_REVOCATION_UNAVAILABLE",
+            "CERTIFICATE_REVOCATION_INVALID",
+            "CERTIFICATE_REVOCATION_INVALID",
+            "CERTIFICATE_REVOCATION_INVALID",
+            "CERTIFICATE_REVOCATION_INVALID",
+            "CERTIFICATE_REVOCATION_STALE",
+            "CERTIFICATE_REVOCATION_STALE",
+        ]
+    finally:
+        engine.stop()
+
+    # 5. Missing revocation pubkey -> CERTIFICATE_REVOCATION_UNAVAILABLE
+    no_key_dir = tmp_path / "no_pubkey"
+    no_key_dir.mkdir()
+    rev_file = no_key_dir / "rev.json"
+    rev_file.write_text("{}", encoding="utf-8")
+    engine2, adapter2, _, _, _, build_intent2 = _make_revocation_engine_setup(
+        no_key_dir, monkeypatch, rev_path=rev_file, rev_pub_hex=""
+    )
+    try:
+        _, intent2 = build_intent2(nonce="n-nokey")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine2.submit_intent(intent2)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_UNAVAILABLE"
+        assert adapter2.submissions == []
+    finally:
+        engine2.stop()
+
+
+def test_revocation_hot_reload_mid_session_without_restart(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from titan.research.promotion_certificate import (
+        CertificateRevocationError,
+        create_signed_revocation_list,
+    )
+
+    rev_file = tmp_path / "hot_reload_rev.json"
+    engine, adapter, _, rev_priv, _, build_intent = _make_revocation_engine_setup(
+        tmp_path, monkeypatch, rev_path=rev_file
+    )
+    try:
+        now = datetime.now(timezone.utc)
+        rev_file.write_text(
+            create_signed_revocation_list(
+                rev_priv,
+                sequence=1,
+                issued_at=(now - timedelta(seconds=5)).isoformat(),
+                expires_at=(now + timedelta(hours=1)).isoformat(),
+            ).to_json(),
+            encoding="utf-8",
+        )
+        _, intent1 = build_intent(nonce="hot-n1")
+        res1 = engine.submit_intent(intent1)
+        assert res1.accepted is True
+        assert len(adapter.submissions) == 1
+
+        # Update revocation list on disk mid-session without restarting engine
+        rev_file.write_text(
+            create_signed_revocation_list(
+                rev_priv,
+                sequence=2,
+                issued_at=(now - timedelta(seconds=2)).isoformat(),
+                expires_at=(now + timedelta(hours=1)).isoformat(),
+                revoked_nonces=("hot-n2",),
+                reason="mid-session-revoke",
+            ).to_json(),
+            encoding="utf-8",
+        )
+        _, intent2 = build_intent(nonce="hot-n2")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent2)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOKED"
+        assert len(adapter.submissions) == 1
+    finally:
+        engine.stop()
+
+
+def test_revocation_anti_rollback_persists_across_restart_and_corrupt_watermark_triggers_kill_switch(
+    tmp_path, monkeypatch
+):
+    from datetime import timedelta
+    from titan._core import ContractType, EventEnvelope, Instrument, InstrumentId
+    from titan.research.promotion_certificate import (
+        CertificateRevocationError,
+        create_signed_revocation_list,
+    )
+
+    rev_file = tmp_path / "rollback_rev.json"
+    engine1, adapter1, _, rev_priv, cfg, build_intent = _make_revocation_engine_setup(
+        tmp_path, monkeypatch, rev_path=rev_file
+    )
+    now = datetime.now(timezone.utc)
+    rev_file.write_text(
+        create_signed_revocation_list(
+            rev_priv,
+            sequence=5,
+            issued_at=(now - timedelta(seconds=5)).isoformat(),
+            expires_at=(now + timedelta(hours=1)).isoformat(),
+        ).to_json(),
+        encoding="utf-8",
+    )
+    _, intent1 = build_intent(nonce="rb-n1")
+    assert engine1.submit_intent(intent1).accepted is True
+    assert len(adapter1.submissions) == 1
+    engine1.stop()
+
+    # Replace file on disk with an older sequence (4 < 5)
+    rev_file.write_text(
+        create_signed_revocation_list(
+            rev_priv,
+            sequence=4,
+            issued_at=(now - timedelta(seconds=3)).isoformat(),
+            expires_at=(now + timedelta(hours=1)).isoformat(),
+        ).to_json(),
+        encoding="utf-8",
+    )
+
+    # Restart engine on the same durable state/event store
+    adapter2 = type(adapter1)()
+    engine2 = PaperTradingEngine(cfg, adapter2)
+    engine2.register_instrument(
+        Instrument(InstrumentId("AAPL", "STOCK"), "0.01", 1, "1.0", ContractType.Stock, "USD", 2)
+    )
+    engine2.start(sync_from_broker=False)
+    try:
+        assert engine2._revocation_high_water_seq == 5
+        _, intent2 = build_intent(nonce="rb-n2")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine2.submit_intent(intent2)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_ROLLBACK"
+        assert adapter2.submissions == []
+
+        # Stubbing verify() still enforces revocation + watermark checks
+        engine2.certificate_registry.verify = lambda cert: True
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine2.submit_intent(intent2)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_ROLLBACK"
+
+        # Inject corrupt RevocationWatermarkUpdated event -> restart triggers kill switch
+        engine2._event_store.append(
+            EventEnvelope(
+                "RevocationWatermarkUpdated",
+                "Execution",
+                str(uuid.uuid4()),
+                "titan_python",
+                json.dumps({"sequence": "corrupt"}),
+            )
+        )
+    finally:
+        engine2.stop()
+
+    adapter3 = type(adapter1)()
+    engine3 = PaperTradingEngine(cfg, adapter3)
+    try:
+        assert engine3._revocation_replay_failed is True
+        assert engine3.risk_gate.kill_switch.blocks_routing() is True
+        _, intent3 = build_intent(nonce="rb-n3")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine3.submit_intent(intent3)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_INVALID"
+        assert adapter3.submissions == []
+    finally:
+        engine3.stop()
+
+
+def test_revocation_watermark_append_failure_and_config_validation(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from titan.research.promotion_certificate import (
+        CertificateRevocationError,
+        create_signed_revocation_list,
+    )
+
+    with pytest.raises(ValueError, match="revocation_max_age_seconds"):
+        PaperConfig(
+            risk_config=RiskConfig(
+                ["AAPL"], Money("50000", "USD"), 1000, 5000, Money("100000", "USD"),
+                0.10, Money("5000", "USD"), 5000, 100,
+            ),
+            revocation_max_age_seconds=True,
+        )
+
+    monkeypatch.setenv("TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS", "not-a-float")
+    with pytest.raises(ValueError, match="TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS"):
+        PaperTradingEngine(
+            PaperConfig(
+                risk_config=RiskConfig(
+                    ["AAPL"], Money("50000", "USD"), 1000, 5000, Money("100000", "USD"),
+                    0.10, Money("5000", "USD"), 5000, 100,
+                ),
+                state_path=str(tmp_path / "bad_env_state.json"),
+            ),
+            SimpleNamespace(),
+        )
+    monkeypatch.delenv("TITAN_EXEC_REVOCATION_MAX_AGE_SECONDS", raising=False)
+
+    rev_file = tmp_path / "append_fail_rev.json"
+    engine, adapter, _, rev_priv, _, build_intent = _make_revocation_engine_setup(
+        tmp_path, monkeypatch, rev_path=rev_file
+    )
+    try:
+        now = datetime.now(timezone.utc)
+        rev_file.write_text(
+            create_signed_revocation_list(
+                rev_priv,
+                sequence=1,
+                issued_at=(now - timedelta(seconds=5)).isoformat(),
+                expires_at=(now + timedelta(hours=1)).isoformat(),
+            ).to_json(),
+            encoding="utf-8",
+        )
+        real_store = engine._event_store
+
+        class _FailWatermarkStore:
+            def append(self, envelope):
+                if envelope.event_type == "RevocationWatermarkUpdated":
+                    raise OSError("disk full")
+                return real_store.append(envelope)
+
+            def __getattr__(self, name):
+                return getattr(real_store, name)
+
+        engine._event_store = _FailWatermarkStore()
+        _, intent = build_intent(nonce="wm-fail-1")
+        with pytest.raises(CertificateRevocationError) as exc_info:
+            engine.submit_intent(intent)
+        assert exc_info.value.reason_code == "CERTIFICATE_REVOCATION_UNAVAILABLE"
+        assert engine._revocation_high_water_seq == 0
+        assert adapter.submissions == []
+    finally:
+        engine._event_store = real_store  # restore before stop
+        engine.stop()
+
+

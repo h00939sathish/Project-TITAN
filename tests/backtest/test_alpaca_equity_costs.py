@@ -15,9 +15,10 @@ def test_alpaca_zero_commission_on_buy():
     # Commission must be exactly $0.00
     assert breakdown.commission_usd == Decimal("0.00")
     
-    # Regulatory fees are $0.00 on BUY orders
+    # Regulatory fees: SEC and TAF are $0.00 on BUY orders; CAT applies to buys and sells
     assert breakdown.sec_fee_usd == Decimal("0.00")
     assert breakdown.finra_taf_usd == Decimal("0.00")
+    assert breakdown.cat_fee_usd == Decimal("0.0003")
     assert breakdown.borrow_fee_usd == Decimal("0.00")
 
     # Spread = $15,000 * 1.0 bps = $1.50
@@ -25,8 +26,8 @@ def test_alpaca_zero_commission_on_buy():
     # Slippage = $15,000 * 0.5 bps = $0.75
     assert breakdown.slippage_usd == Decimal("0.7500")
 
-    # Total friction = $1.50 + $0.75 = $2.25
-    assert breakdown.total_friction_usd == Decimal("2.2500")
+    # Total friction = $1.50 + $0.75 + $0.0003 = $2.2503
+    assert breakdown.total_friction_usd == Decimal("2.2503")
 
 
 def test_alpaca_regulatory_fees_on_sell():
@@ -38,22 +39,29 @@ def test_alpaca_regulatory_fees_on_sell():
     # Commission = $0.00
     assert breakdown.commission_usd == Decimal("0.00")
 
-    # SEC Fee: $100,000 * 0.0000278 = $2.78
-    assert breakdown.sec_fee_usd == Decimal("2.78")
+    # SEC Fee (Apr 2026+): $100,000 * 0.0000206 = $2.06
+    assert breakdown.sec_fee_usd == Decimal("2.06")
 
-    # FINRA TAF: 1,000 shares * $0.000166 = $0.166 -> $0.17 rounded up
-    assert breakdown.finra_taf_usd == Decimal("0.17")
+    # FINRA TAF (2026): 1,000 shares * $0.000195 = $0.195 -> $0.20 rounded up
+    assert breakdown.finra_taf_usd == Decimal("0.20")
+
+    # FINRA CAT: 1,000 shares * $0.000003 = $0.003
+    assert breakdown.cat_fee_usd == Decimal("0.003")
 
     # Spread = $10.00, Slippage = $5.00
     assert breakdown.spread_usd == Decimal("10.0000")
     assert breakdown.slippage_usd == Decimal("5.0000")
 
-    # Total = 10 + 5 + 2.78 + 0.17 = 17.95
-    assert breakdown.total_friction_usd == Decimal("17.9500")
+    # Total = 10 + 5 + 2.06 + 0.20 + 0.003 = 17.263
+    assert breakdown.total_friction_usd == Decimal("17.263")
 
 
-def test_alpaca_etb_short_zero_borrow():
+def test_alpaca_taf_per_trade_cap_and_etb_short():
     model = AlpacaEquityCostModel.standard_retail()
+
+    # 100,000 shares exceeds $9.79 TAF cap ($19.50 raw -> capped at $9.79)
+    capped = model.calculate_cost(side="sell", shares=100_000, price=10.0)
+    assert capped.finra_taf_usd == Decimal("9.79")
 
     # Short 500 shares @ $200 = $100,000 notional (ETB share held 10 days)
     breakdown = model.calculate_cost(
@@ -70,9 +78,10 @@ def test_alpaca_etb_short_zero_borrow():
     # ETB borrow fee is strictly $0.00
     assert breakdown.borrow_fee_usd == Decimal("0.00")
 
-    # Sells incur SEC & TAF
-    assert breakdown.sec_fee_usd == Decimal("2.78")
-    assert breakdown.finra_taf_usd == Decimal("0.09")
+    # Sells incur SEC, TAF, and CAT
+    assert breakdown.sec_fee_usd == Decimal("2.06")
+    assert breakdown.finra_taf_usd == Decimal("0.10")
+    assert breakdown.cat_fee_usd == Decimal("0.0015")
 
 
 def test_alpaca_htb_short_penalty():
@@ -101,7 +110,8 @@ def test_alpaca_stressed_adverse_cost_schedule():
 
     assert breakdown.spread_usd == Decimal("3.0000")
     assert breakdown.slippage_usd == Decimal("1.5000")
-    assert breakdown.total_friction_usd == Decimal("4.5000")
+    assert breakdown.cat_fee_usd == Decimal("0.0003")
+    assert breakdown.total_friction_usd == Decimal("4.5003")
 
 
 def test_alpaca_to_venue_cost_schedule():

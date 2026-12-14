@@ -13,17 +13,25 @@ Usage:
     python scripts/paper_session.py --mode broker-paper --data-file tests/fixtures/...    # Alpaca paper
 """
 import argparse
+import atexit
 import json
 import os
 import signal
 from pathlib import Path
 import sys
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 _PROJECT_SRC = str(Path(__file__).resolve().parent.parent / "src")
 if _PROJECT_SRC not in sys.path:
     sys.path.insert(0, _PROJECT_SRC)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
+
+_NY_TZ = ZoneInfo("America/New_York")
 
 from dotenv import load_dotenv
 
@@ -39,29 +47,119 @@ from titan._core import (
     TradeIntent,
 )
 from titan.execution import (
-    AdapterError,
-    AlpacaAdapter,
     PaperConfig,
     PaperTradingEngine,
     SimFillQuality,
-    SimulatedAdapter,
 )
-from titan.execution.alpaca_adapter import create_broker_paper_adapter
+from titan.execution.provider_factory import (
+    _resolve_broker,
+    _resolve_data_provider,
+    build_execution_providers,
+)
 from titan.data.approved import load_approved, ApprovedDataSource, DataSourceError
-from titan.data.calendar import is_trading_day, next_trading_day, previous_trading_day
+from titan.data.calendar import is_early_close, is_trading_day, next_trading_day, previous_trading_day
 from titan.data.alpaca_feed import AlpacaDataFeed
 from titan.research.qualification import QualifiedStrategyPool
 from titan.research.shadow import ShadowRunner
 from titan.strategies.bridge import StrategyBridge
 from titan.operations.logging import StructuredLogger, LogSeverity
 from titan.operations._metrics_integration import (
+    compliance_policy_rejections, feed_recovery_attempts,
     get_registry, intents_evaluated, intents_rejected,
     orders_filled, orders_submitted,
 )
+from titan.operations.export import PrometheusExporter
+from titan.operations.observability import flush_runner_observability
 from titan.operations.telemetry import SystemState
 
 SESSION_START = datetime.now(timezone.utc)
 RUNNING = True
+OBSERVABILITY_INTERVAL_SECONDS = 300.0
+_METRICS_EXPORTER: PrometheusExporter | None = None
+
+
+def _resolve_metrics_port(explicit: int | None = None) -> int | None:
+    """Metrics port: ``--metrics-port`` wins, then TITAN_PROMETHEUS_PORT, PROMETHEUS_PORT."""
+    for candidate in (
+        explicit,
+        os.environ.get("TITAN_PROMETHEUS_PORT", "").strip(),
+        os.environ.get("PROMETHEUS_PORT", "").strip(),
+    ):
+        if not candidate:
+            continue
+        try:
+            return int(candidate)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _flush_observability(
+    *,
+    context: str,
+    registry=None,
+    correlation_id: str | None = None,
+    directory: str | None = None,
+    alert_directory: str | None = None,
+) -> dict:
+    """Push safety signals out of process: snapshot first, then evaluated alerts.
+
+    Never raises and never changes routing state; see
+    ``titan.operations.observability.flush_runner_observability``.
+    """
+    return flush_runner_observability(
+        context=context,
+        registry=registry,
+        correlation_id=correlation_id,
+        directory=directory,
+        alert_directory=alert_directory,
+    )
+
+
+def _start_metrics_exporter(port: int | None) -> PrometheusExporter | None:
+    """Bind the loopback /metrics endpoint; a busy port degrades to file snapshots."""
+    global _METRICS_EXPORTER
+    if port is None:
+        return None
+    exporter = PrometheusExporter(get_registry())
+    try:
+        bound = exporter.start(port=port)
+    except Exception as exc:  # noqa: BLE001 - exporter is optional, session is not
+        print(f"WARNING: metrics exporter failed to start: {exc}", flush=True)
+        return None
+    _METRICS_EXPORTER = exporter
+    atexit.register(_stop_metrics_exporter)
+    print(f"Prometheus exporter on http://{exporter.host}:{bound}/metrics", flush=True)
+    return exporter
+
+
+def _stop_metrics_exporter() -> None:
+    global _METRICS_EXPORTER
+    exporter = _METRICS_EXPORTER
+    _METRICS_EXPORTER = None
+    if exporter is not None:
+        exporter.stop()
+
+
+SAFETY_SIGNAL_METRICS = (
+    "execution.adapter_health",
+    "execution.broker_truth_freshness_rejections",
+    "execution.certificate_rejections",
+    "execution.compliance_policy_rejections",
+    "execution.feed_recovery_attempts",
+    "drift_count_critical",
+    "orders_unknown",
+    "risk.kill_switch_state",
+)
+
+
+def _safety_signal_totals(registry=None) -> dict[str, float]:
+    """Aggregate the safety signals so a change can be detected between cycles."""
+    totals: dict[str, float] = {}
+    for mv in (registry if registry is not None else get_registry()).snapshot_metrics():
+        if mv.name in SAFETY_SIGNAL_METRICS:
+            totals[mv.name] = totals.get(mv.name, 0.0) + float(mv.value)
+    return totals
 
 
 def _shutdown(signum: int, frame: object) -> None:
@@ -85,10 +183,12 @@ class StrategyRunner:
         max_stale_days: int = 2,
         live_feed: object = None,
         intraday: bool = False,
+        tws: bool = False,
     ) -> None:
         self.instruments = instruments
         self.mode = mode
         self._intraday = intraday
+        self._tws = tws
         self._index: dict[str, int] = {i: 0 for i in instruments}
         self._prices: dict[str, list[float]] = {i: [] for i in instruments}
         self._bar_dates: dict[str, list[str]] = {i: [] for i in instruments}
@@ -126,6 +226,13 @@ class StrategyRunner:
         for instr in self.instruments:
             bars = self._live_feed.fetch_to_approved(instr)
             if not bars:
+                if self._tws:
+                    print(
+                        f"FATAL: TWS_PROVIDER_UNAVAILABLE: no bars from TWS for {instr}; "
+                        f"refusing synthetic fallback",
+                        flush=True,
+                    )
+                    sys.exit(1)
                 prices = _synthetic_prices(instr)
                 self._prices[instr] = prices
                 self._bar_dates[instr] = [
@@ -151,7 +258,7 @@ class StrategyRunner:
         except DataSourceError as e:
             msg = f"FATAL: approved data source rejected: {e}"
             print(msg, flush=True)
-            if self.mode in ("paper-preflight", "broker-paper"):
+            if self.mode in ("paper-preflight", "broker-paper") or self._tws:
                 sys.exit(1)
             print(f"Falling back to synthetic prices for {self.instruments}", flush=True)
             for instr in self.instruments:
@@ -162,7 +269,7 @@ class StrategyRunner:
         if missing:
             msg = f"FATAL: instruments missing from approved data: {missing}"
             print(msg, flush=True)
-            if self.mode in ("paper-preflight", "broker-paper"):
+            if self.mode in ("paper-preflight", "broker-paper") or self._tws:
                 sys.exit(1)
             print("Falling back to synthetic prices", flush=True)
             for instr in self.instruments:
@@ -300,51 +407,170 @@ def _symbol(state: str) -> str:
     return symbols.get(state, "[?]")
 
 
-def _build_adapter(mode: str, use_tws: bool = False) -> SimulatedAdapter | AlpacaAdapter:
-    """Return the adapter for the given mode.
+def _build_adapter(mode: str, use_tws: bool = False) -> object:
+    """Return the adapter for a legacy CLI ``--mode`` / ``--tws`` selection.
 
-    If use_tws is True → IBKRPaperAdapter
-    elif mode == "broker-paper" → AlpacaAdapter
-    else → SimulatedAdapter
+    Thin compatibility wrapper only: provider construction is centralized in
+    :func:`build_execution_providers`, which is fail-closed. A TWS adapter that
+    cannot authenticate or heartbeat raises ``TWS_PROVIDER_UNAVAILABLE`` from the
+    factory and never falls back to ``SimulatedAdapter`` / ``AlpacaAdapter`` or
+    synthetic prices.
     """
+    kwargs: dict = {"mode": mode, "data_provider": "replay", "feed_factory": None}
     if use_tws:
-        try:
-            from titan.execution.ibkr_adapter import IBKRPaperAdapter
-            adapter = IBKRPaperAdapter()
-            adapter.authenticate()
-            health = adapter.heartbeat()
-            if health.connected:
-                print("tws: IBKR paper adapter connected", flush=True)
-                return adapter
-            print("tws: IBKR adapter heartbeat failed, falling back to SimulatedAdapter", flush=True)
-        except Exception as e:
-            print(f"tws: IBKR adapter failed ({e}), using SimulatedAdapter", flush=True)
+        kwargs["broker"] = "tws"
+    adapter, _, _, _ = build_execution_providers(**kwargs)
+    return adapter
 
-    if mode == "broker-paper":
-        try:
-            adapter = create_broker_paper_adapter()
-        except AdapterError as e:
-            print(f"FATAL: {e}", flush=True)
-            sys.exit(1)
-        print(f"broker-paper: Alpaca paper account at {adapter._base_url}", flush=True)
-        return adapter
 
-    return SimulatedAdapter()
+def _tws_data_feed_connected(feed: object) -> bool:
+    """True when a non-intraday TWSDataFeed completed its TWS handshake."""
+    client = getattr(feed, "_client", None)
+    if client is None:
+        return False
+    try:
+        return client.serverVersion() is not None
+    except Exception:
+        return False
+
+
+def _connect_realtime_feed(
+    provider: str, instruments: tuple[str, ...], bar_size: str
+) -> object:
+    """Build a realtime feed instance for *provider* ('tws', 'alpaca-iex', 'alpaca-sip')."""
+    if provider == "tws":
+        from titan.data.tws_feed import TWSRealtimeFeed
+
+        feed = TWSRealtimeFeed(list(instruments), bar_size=bar_size)
+        print(f"TWS realtime feed connected ({bar_size}) for {list(instruments)}", flush=True)
+        return feed
+    if provider.startswith("alpaca-"):
+        from titan.data.alpaca_realtime_feed import AlpacaRealtimeFeed
+
+        data_feed = provider.split("-", 1)[1]
+        feed = AlpacaRealtimeFeed(
+            list(instruments),
+            bar_size=bar_size,
+            data_feed=data_feed,
+        )
+        print(
+            f"Alpaca realtime feed connected ({bar_size}, feed={data_feed}) for {list(instruments)}",
+            flush=True,
+        )
+        return feed
+    raise ValueError(f"Unknown realtime data provider: {provider!r}")
+
+
+def _parse_etb_symbols(raw: str | None) -> frozenset[str] | None:
+    if raw is None or not raw.strip():
+        return None
+    syms = frozenset(sym.strip().upper() for sym in raw.split(",") if sym.strip())
+    return syms or None
+
+
+def _compliance_reason_tag(reason: str) -> str:
+    low = reason.lower()
+    if "order price" in low:
+        return "missing_price"
+    if "pdt" in low or "buffer" in low:
+        return "pdt_restricted"
+    if "long-only" in low:
+        return "long_only_tier"
+    if "etb" in low or "hard-to-borrow" in low or "locate" in low:
+        return "etb_short_rejected"
+    if "notional" in low:
+        return "max_notional"
+    if "auction" in low:
+        return "auction_cross"
+    if "fill-to-cancel" in low or "surveillance" in low:
+        return "surveillance_ratio"
+    if "share count" in low:
+        return "min_shares"
+    return "policy_rejected"
+
+
+def evaluate_alpaca_entry_compliance(
+    policy: object | None,
+    intent: TradeIntent,
+    *,
+    current_equity: Decimal,
+    long_qty: int = 0,
+    short_qty: int = 0,
+    etb_set: frozenset[str] | None = None,
+) -> tuple[bool, str, bool]:
+    """Run ``AlpacaComplianceGate.validate_entry`` on opening entries before engine submission.
+
+    Returns ``(allowed, reason, is_entry)``. Closing an existing long or short position is
+    treated as an exit and allowed through without entry validation.
+    """
+    if policy is None:
+        return True, "NO_POLICY", False
+
+    side_upper = str(intent.side or "").strip().upper()
+    try:
+        shares_dec = Decimal(str(intent.quantity or "0"))
+        shares = int(shares_dec)
+    except (InvalidOperation, ValueError):
+        shares = 0
+
+    if side_upper == "BUY":
+        if short_qty >= shares > 0:
+            return True, "EXIT_COVER", False
+        compliance_side = "long"
+    elif side_upper == "SELL":
+        if long_qty >= shares > 0:
+            return True, "EXIT_LONG", False
+        compliance_side = "short"
+    else:
+        return False, f"REJECTED: unsupported order side {side_upper!r}", True
+
+    symbol = str(intent.instrument_id).strip().upper()
+    raw_price = str(intent.price).strip() if intent.price is not None else ""
+    try:
+        price_dec = Decimal(raw_price) if raw_price else None
+    except (InvalidOperation, ValueError):
+        price_dec = None
+    if price_dec is None or not price_dec.is_finite() or price_dec <= 0:
+        # A silently zero notional would leave the PDT / notional checks inert, so
+        # an opening entry with an unmeasurable price must fail closed. Exits are
+        # already short-circuited above and remain allowed without a price.
+        return (
+            False,
+            "REJECTED: missing or invalid order price for compliance check",
+            True,
+        )
+    notional_usd = price_dec * Decimal(max(shares, 0))
+    is_etb = None if etb_set is None else (symbol in etb_set)
+
+    ok, reason = policy.validate_entry(  # type: ignore[attr-defined]
+        symbol=symbol,
+        side=compliance_side,
+        shares=shares,
+        notional_usd=notional_usd,
+        current_equity=current_equity,
+        is_etb=is_etb,
+        order_type=str(intent.order_type).lower(),
+        time_in_force=str(intent.time_in_force).lower(),
+    )
+    return bool(ok), str(reason), True
 
 
 
 def _merge_config(args, config: dict) -> None:
     """Overlay CLI args onto config dict. CLI values win (non-default)."""
     cli_defaults = {
-        "mode": "simulation", "instruments": "SPY,QQQ", "interval": 60,
+        "mode": "simulation", "broker": None, "data_provider": None,
+        "instruments": "SPY,QQQ", "interval": 60,
         "reconcile_interval": 300, "metrics_interval": 900, "data_file": None,
         "min_bars": 252, "max_stale_days": 2, "state_path": ".titan_state.json",
         "log_file": None, "order_size": 1, "starting_capital": "100000",
         "status_only": False, "strategy": "ma-crossover",
         "strategy_params": '{"fast":5,"slow":20}', "live_data": False,
-        "tws": False, "dashboard": None,
+        "tws": False, "dashboard": None, "metrics_port": None,
         "intraday": False, "bar_size": "5 mins",
+        "data_feed": "iex",
         "order_type": "market", "limit_offset": 0.01,
+        "no_eod_debate": False,
     }
     for key, default in cli_defaults.items():
         cli_val = getattr(args, key, None)
@@ -356,9 +582,88 @@ def _merge_config(args, config: dict) -> None:
         setattr(args, key, cfg_val)
 
 
+def _tws_wall_clock_provider() -> SimpleNamespace:
+    """Build a market-clock snapshot from US equities calendar + UTC wall clock for TWS."""
+    now_utc = datetime.now(timezone.utc)
+    now_et = now_utc.astimezone(_NY_TZ)
+    et_date = now_et.date()
+    early = bool(is_early_close(et_date))
+    open_et = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+    close_et = now_et.replace(hour=13 if early else 16, minute=0, second=0, microsecond=0)
+    is_open = (
+        now_et.weekday() < 5
+        and bool(is_trading_day(et_date))
+        and (open_et <= now_et < close_et)
+    )
+    return SimpleNamespace(timestamp=now_utc, is_open=is_open, next_open=None)
 
-def main() -> None:
-    load_dotenv()
+
+def _maybe_trigger_eod_debate(
+    *,
+    mode: str,
+    use_tws: bool = False,
+    no_eod_debate: bool,
+    now: datetime,
+    eod_done_dates: set[date],
+    logger: StructuredLogger,
+) -> None:
+    """Trigger post-close EOD report & debate once per trading day in live paper modes."""
+    if (mode != "broker-paper" and not use_tws) or no_eod_debate:
+        return
+    now_et = now.astimezone(_NY_TZ)
+    et_date = now_et.date()
+    if et_date in eod_done_dates:
+        return
+    if not (now_et.hour > 13 or (now_et.hour == 13 and now_et.minute >= 5)):
+        return
+    try:
+        from scripts import schedule_alpaca_rebalance
+
+        if mode == "broker-paper":
+            eod_res = schedule_alpaca_rebalance.maybe_run_eod_debate_after_close(
+                dry_run=False,
+                strategy_id="broker-paper",
+            )
+        else:
+            has_alpaca_keys = bool(
+                os.environ.get("APCA_API_KEY_ID", "").strip()
+                and os.environ.get("APCA_API_SECRET_KEY", "").strip()
+            )
+            if has_alpaca_keys:
+                eod_res = schedule_alpaca_rebalance.maybe_run_eod_debate_after_close(
+                    dry_run=False,
+                    strategy_id="tws-paper",
+                )
+            else:
+                eod_res = schedule_alpaca_rebalance.maybe_run_eod_debate_after_close(
+                    dry_run=False,
+                    strategy_id="tws-paper",
+                    clock_provider=_tws_wall_clock_provider,
+                    eod_debate_fn=lambda trading_date: schedule_alpaca_rebalance._default_eod_report_runner(
+                        trading_date, include_debate=False
+                    ),
+                )
+        reason_code = getattr(eod_res, "reason_code", "")
+        if getattr(eod_res, "executed", False):
+            eod_done_dates.add(et_date)
+            logger.info("eod_debate", f"EOD debate executed for {et_date.isoformat()}")
+        elif reason_code in (
+            "EOD_DEBATE_DUPLICATE_CYCLE",
+            "EOD_DEBATE_FAILED",
+            "EOD_DEBATE_HOLIDAY_CLOSED",
+        ):
+            eod_done_dates.add(et_date)
+            if reason_code == "EOD_DEBATE_FAILED":
+                logger.warning(
+                    "eod_debate",
+                    f"EOD debate failed for {et_date.isoformat()} ({reason_code})",
+                )
+    except Exception as e:
+        logger.warning("eod_debate", f"EOD debate check error: {e}")
+        print(f"WARNING: EOD debate check error: {e}", flush=True)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Phase J 90-day paper session runner",
         epilog="Modes: simulation (default, synthetic data OK) | paper-preflight (strict, requires --data-file) | broker-paper (Alpaca paper, requires .env + --data-file)",
@@ -437,12 +742,24 @@ def main() -> None:
     )
     parser.add_argument(
         "--intraday", action="store_true",
-        help="Stream realtime intraday bars from TWS (reqHistoricalData keepUpToDate) and trade "
-             "completed bars during RTH only. Requires --tws.",
+        help="Stream realtime intraday bars (TWS keepUpToDate or Alpaca StockDataStream) and trade "
+             "completed bars during RTH only. Requires --tws or --mode broker-paper.",
     )
     parser.add_argument(
         "--bar-size", default="5 mins",
-        help="TWS bar size for --intraday mode (default: 5 mins)",
+        help="Bar size for --intraday mode (default: 5 mins)",
+    )
+    parser.add_argument(
+        "--broker", default=None, choices=["simulated", "alpaca", "tws"],
+        help="Execution broker provider (overrides --mode/--tws alias)",
+    )
+    parser.add_argument(
+        "--data-provider", default=None, choices=["replay", "alpaca-iex", "alpaca-sip", "tws"],
+        help="Market data provider (overrides --tws/--data-feed alias)",
+    )
+    parser.add_argument(
+        "--data-feed", default="iex", choices=["iex", "sip"],
+        help="Alpaca market data feed for broker-paper --intraday (default: iex)",
     )
     parser.add_argument(
         "--enable-fx", action="store_true",
@@ -475,6 +792,22 @@ def main() -> None:
         "--dashboard", nargs="?", const=8082, type=int, default=None, metavar="PORT",
         help="Start the TITAN Dashboard server (default port: 8082). Pass a port number to override.",
     )
+    parser.add_argument(
+        "--no-eod-debate",
+        action="store_true",
+        help="Disable automatic post-close EOD report & debate trigger in live paper modes",
+    )
+    parser.add_argument(
+        "--metrics-port", type=int, default=None, metavar="PORT",
+        help="Serve /metrics on 127.0.0.1:<port> (env: TITAN_PROMETHEUS_PORT, PROMETHEUS_PORT). "
+             "Snapshots and alerts are spooled to disk with or without it.",
+    )
+    return parser
+
+
+def main() -> None:
+    load_dotenv()
+    parser = _build_arg_parser()
     args = parser.parse_args()
 
     if not args.config and Path("session_config.json").exists():
@@ -488,19 +821,31 @@ def main() -> None:
             print(f"Loaded config from {args.config}", flush=True)
 
 
-    if args.intraday and not args.tws:
-        print("FATAL: --intraday requires --tws (realtime bars come from TWS)", flush=True)
+    resolved_broker = _resolve_broker(args.broker, args.mode, args.tws)
+    resolved_provider = _resolve_data_provider(
+        args.data_provider, resolved_broker, args.data_feed
+    )
+    use_realtime_feed = bool(
+        args.intraday
+        or (args.data_provider is not None and resolved_provider != "replay")
+    )
+
+    if args.intraday and resolved_provider == "replay":
+        print(
+            "FATAL: --intraday requires --tws, --mode broker-paper, or a realtime --data-provider",
+            flush=True,
+        )
         sys.exit(1)
 
     instruments = [s.strip() for s in args.instruments.split(",") if s.strip()]
 
-    if args.mode == "broker-paper":
+    if resolved_broker == "alpaca":
         if args.interval < 60:
-            print(f"FATAL: broker-paper requires --interval >= 60 (got {args.interval})", flush=True)
+            print(f"FATAL: alpaca broker requires --interval >= 60 (got {args.interval})", flush=True)
             sys.exit(1)
         if len(instruments) > 10:
             kept = instruments[:10]
-            print(f"broker-paper limited to 10 instruments: using only {kept} (was {instruments})", flush=True)
+            print(f"alpaca broker limited to 10 instruments: using only {kept} (was {instruments})", flush=True)
             instruments = kept
 
     from titan._core import ContractType, Instrument, InstrumentId
@@ -559,31 +904,66 @@ def main() -> None:
         state_path=args.state_path,
     )
 
-    adapter = _build_adapter(args.mode, use_tws=args.tws)
+    def _select_feed(provider: str, instrs: tuple[str, ...], bar_size: str) -> object | None:
+        if not use_realtime_feed:
+            return None
+        return _connect_realtime_feed(provider, instrs, bar_size)
 
-    if args.tws:
-        if args.intraday:
-            from titan.data.tws_feed import TWSRealtimeFeed
-            feed = TWSRealtimeFeed(instruments, bar_size=args.bar_size)
-            print(f"TWS realtime feed connected ({args.bar_size}) for {instruments}", flush=True)
-        else:
-            from titan.data.tws_feed import TWSDataFeed
-            feed = TWSDataFeed()
-            print(f"TWS data feed connected for {instruments}", flush=True)
-    elif args.live_data and args.mode in ("broker-paper", "paper-preflight"):
-        feed = AlpacaDataFeed(paper=(args.mode == "broker-paper"))
+    try:
+        adapter, feed, compliance_policy, provider_config = build_execution_providers(
+            broker=args.broker,
+            data_provider=args.data_provider,
+            mode=args.mode,
+            tws=args.tws,
+            instruments=instruments,
+            bar_size=args.bar_size,
+            data_feed=args.data_feed,
+            feed_factory=_select_feed,
+        )
+    except Exception as exc:
+        print(f"FATAL: provider initialization failed: {exc}", flush=True)
+        logger.error("phase_j", f"Provider initialization failed: {exc}")
+        if log_handler:
+            log_handler.close()
+        sys.exit(1)
+
+    if provider_config.broker == "alpaca":
+        print(
+            f"broker-paper: Alpaca paper account at "
+            f"{getattr(adapter, '_base_url', 'unknown')}",
+            flush=True,
+        )
+    elif provider_config.broker == "tws":
+        print("tws: IBKR paper adapter connected", flush=True)
+
+    if feed is None and provider_config.broker == "tws" and not use_realtime_feed:
+        from titan.data.tws_feed import TWSDataFeed
+        feed = TWSDataFeed()
+        if not _tws_data_feed_connected(feed):
+            msg = (
+                "TWS_PROVIDER_UNAVAILABLE: TWS daily data feed failed to connect "
+                "(serverVersion is None); refusing synthetic fallback"
+            )
+            print(f"FATAL: {msg}", flush=True)
+            logger.error("phase_j", msg)
+            if log_handler:
+                log_handler.close()
+            sys.exit(1)
+        print(f"TWS data feed connected for {instruments}", flush=True)
+    elif feed is None and args.live_data and (
+        provider_config.broker == "alpaca" or args.mode == "paper-preflight"
+    ):
+        feed = AlpacaDataFeed(paper=True, data_feed=args.data_feed)
         for instr in instruments:
             bars = feed.fetch_to_approved(instr)
             for b in bars:
                 pass  # validated — data stays in AlpacaDataFeed cache
         print(f"Live data feed active for {instruments}", flush=True)
-    else:
-        feed = None
 
     # ADR-019: the release gate verifies control health via a data-feed-owned
-    # FeedHealthSnapshot. Only the TWS realtime feed satisfies the contract;
-    # anything else (TWSDataFeed, AlpacaDataFeed, None) fails closed on release.
-    if args.tws and args.intraday:
+    # FeedHealthSnapshot. Realtime intraday feeds (TWSRealtimeFeed / AlpacaRealtimeFeed)
+    # satisfy the contract; non-realtime feeds fail closed on release.
+    if use_realtime_feed and feed is not None:
         from titan.data.feed_health import FeedHealthSnapshot
         snapshot = FeedHealthSnapshot(
             feed,
@@ -604,14 +984,16 @@ def main() -> None:
         if inst:
             engine.register_instrument(inst)
 
+    runner_mode = "broker-paper" if provider_config.broker == "alpaca" else args.mode
     strategies = StrategyRunner(
         instruments,
-        args.mode,
+        runner_mode,
         args.data_file,
         min_bars=args.min_bars,
         max_stale_days=args.max_stale_days,
         live_feed=feed,
-        intraday=args.intraday,
+        intraday=use_realtime_feed,
+        tws=(provider_config.broker == "tws"),
     )
 
     bridge_state_file = Path(args.state_path).with_suffix(".bridge_state")
@@ -662,6 +1044,7 @@ def main() -> None:
             lot_sizes=lot_sizes,
             order_type=args.order_type,
             limit_offset=args.limit_offset,
+            certificate_ref=os.environ.get("TITAN_EXEC_CERT_REF") or "dummy_cert_for_paper_session",
         )
 
     # Restore bridge state (engine state restored from EventStore on start)
@@ -676,7 +1059,7 @@ def main() -> None:
     # Warm indicators from historical prices so replay doesn't fire signals.
     for instr in instruments:
         prices = strategies._prices.get(instr, [])
-        if args.intraday:
+        if use_realtime_feed:
             # Intraday: warm the signal function with the backfilled bars and mark
             # the last (stale) one processed so the first intent comes from a bar
             # that completes during the live session.
@@ -708,16 +1091,22 @@ def main() -> None:
         _print_status(engine, strategies)
         return
 
+    session_marker = f"paper-session-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     try:
-        session = engine.start(sync_from_broker=(args.mode == "broker-paper"))
+        session = engine.start(sync_from_broker=(provider_config.broker == "alpaca"))
     except Exception as e:
         print(f"FATAL: broker authentication failed: {e}", flush=True)
         logger.error("phase_j", f"Broker auth failed: {e}")
+        _flush_observability(context="broker_auth_failed", correlation_id=session_marker)
         if log_handler:
             log_handler.close()
         sys.exit(1)
     logger.info("phase_j", f"Session {session.session_id} started")
-    print(f"Session {session.session_id} started — Phase J ({args.mode}) running", flush=True)
+    print(
+        f"Session {session.session_id} started — Phase J "
+        f"(broker={provider_config.broker}, data={provider_config.data_provider}) running",
+        flush=True,
+    )
 
     if shadow:
         shadow._session_id = session.session_id
@@ -737,6 +1126,12 @@ def main() -> None:
         _dashboard_thread.start()
         print(f"TITAN Dashboard started on http://127.0.0.1:{_port}", flush=True)
 
+    _start_metrics_exporter(_resolve_metrics_port(args.metrics_port))
+    _flush_observability(
+        context=f"session_started:{provider_config.broker}/{provider_config.data_provider}",
+        correlation_id=session_marker,
+    )
+
     # Sync position state with portfolio (after start so broker-paper positions are loaded)
     for instr in instruments:
         pos = engine.portfolio.get_position(instr)
@@ -754,9 +1149,13 @@ def main() -> None:
         next_day = next_trading_day(today)
         print(f"Market is closed today ({today}). Next trading day: {next_day}", flush=True)
 
+    etb_symbols = _parse_etb_symbols(os.environ.get("TITAN_ETB_SYMBOLS"))
     last_reconcile = 0.0
     last_metrics_dump = 0.0
+    last_obs_flush = time.monotonic()
+    last_safety_totals = _safety_signal_totals()
     cycle_count = 0
+    eod_done_dates: set[date] = set()
 
     while RUNNING:
         cycle_start = time.monotonic()
@@ -764,6 +1163,16 @@ def main() -> None:
         now = datetime.now(timezone.utc)
 
         engine.status()
+
+        # Observability is event-driven first, periodic second: any move in a safety
+        # signal is exported immediately, otherwise the cadence bounds the blind spot.
+        safety_totals = _safety_signal_totals()
+        if safety_totals != last_safety_totals:
+            _flush_observability(context="safety_signal_change", correlation_id=session_marker)
+            last_safety_totals = safety_totals
+        elif cycle_start - last_obs_flush >= OBSERVABILITY_INTERVAL_SECONDS:
+            _flush_observability(context="periodic", correlation_id=session_marker)
+            last_obs_flush = cycle_start
 
         if args.intraday:
             # Pull the latest completed bars before processing so signals fire on
@@ -814,7 +1223,7 @@ def main() -> None:
         # Reconnect guard: if TWS drops (restart, network), re-authenticate and
         # re-import broker truth so the next reconcile starts from a consistent
         # state instead of tripping the kill switch on stale portfolios.
-        if args.tws and cycle_count % 60 == 0:
+        if provider_config.broker == "tws" and cycle_count % 60 == 0:
             try:
                 health = adapter.heartbeat()
                 if health is not None and not health.connected:
@@ -835,10 +1244,11 @@ def main() -> None:
         # no new completed bars. Reconnect + resubscribe, verify bars advance, and
         # stay FAIL-CLOSED (no intents) until the feed is fresh again.
         feed_ok = True
-        if feed:
+        if feed and use_realtime_feed:
             stale_after_s = max(30.0, float(bar_seconds * 2))
             if feed.needs_recovery() or not feed.is_healthy(stale_after_s=stale_after_s):
                 print("[feed] unhealthy — attempting reconnect/resubscribe", flush=True)
+                feed_recovery_attempts.inc()
                 try:
                     ref_ts = feed.latest_ts()
                     feed.recover()
@@ -902,7 +1312,7 @@ def main() -> None:
             # completed 5-min bars (the forming bar is excluded by the feed), so this
             # check must not suppress them.
             today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            if not args.intraday and bar_date == today_str:
+            if not use_realtime_feed and bar_date == today_str:
                 continue
             if pool:
                 intent = pool.on_price(instr, price, bar_date=bar_date, bar=bar_ohlc)
@@ -915,7 +1325,43 @@ def main() -> None:
             # Fail-closed: never emit an intent while the feed is unhealthy/stalled.
             if not feed_ok:
                 continue
-            result = engine.submit_intent(intent)
+            if compliance_policy is not None:
+                pos = engine.portfolio.get_position(instr)
+                pos_qty = int(pos.quantity) if pos is not None else 0
+                pos_side_str = str(pos.side).upper() if pos is not None else ""
+                long_qty = pos_qty if pos_qty > 0 and "SHORT" not in pos_side_str else 0
+                short_qty = pos_qty if pos_qty > 0 and "SHORT" in pos_side_str else 0
+                try:
+                    eq_dec = Decimal(str(engine.status().portfolio_value.amount))
+                except Exception:
+                    eq_dec = Decimal(str(args.starting_capital))
+                allowed, policy_reason, _ = evaluate_alpaca_entry_compliance(
+                    compliance_policy,
+                    intent,
+                    current_equity=eq_dec,
+                    long_qty=long_qty,
+                    short_qty=short_qty,
+                    etb_set=etb_symbols,
+                )
+                if not allowed:
+                    compliance_policy_rejections.inc(
+                        tags={"reason": _compliance_reason_tag(policy_reason)}
+                    )
+                    logger.warning(
+                        "compliance",
+                        f"Intent blocked by AlpacaComplianceGate for {instr}: {policy_reason}",
+                    )
+                    print(
+                        f"COMPLIANCE BLOCKED {instr}: {policy_reason}",
+                        flush=True,
+                    )
+                    continue
+            try:
+                result = engine.submit_intent(intent)
+            except Exception as exc:
+                logger.warning("strategy", f"Intent submission failed for {instr}: {exc}")
+                print(f"WARNING: Intent rejected for {instr}: {exc}", flush=True)
+                continue
             if result.accepted:
                 logger.info("strategy", f"Intent accepted for {instr}: {result.broker_order_id}")
                 # Admission semantics: only accepted intents update bridge
@@ -925,6 +1371,16 @@ def main() -> None:
                     bridge.admitted(instr, intent.side)
             else:
                 logger.warning("strategy", f"Intent rejected for {instr}: {result.rejection_reason}")
+
+        if provider_config.broker in ("alpaca", "tws") and not args.no_eod_debate:
+            _maybe_trigger_eod_debate(
+                mode="broker-paper" if provider_config.broker == "alpaca" else args.mode,
+                use_tws=(provider_config.broker == "tws"),
+                no_eod_debate=args.no_eod_debate,
+                now=now,
+                eod_done_dates=eod_done_dates,
+                logger=logger,
+            )
 
         elapsed = time.monotonic() - cycle_start
         if elapsed < args.interval:
@@ -1005,6 +1461,11 @@ def main() -> None:
         )
 
     logger.info("phase_j", "Session stopping")
+    if feed is not None and hasattr(feed, "disconnect"):
+        try:
+            feed.disconnect()
+        except Exception:
+            pass
     engine.stop()
 
     # Persist bridge state separately (engine state is in EventStore)
@@ -1015,6 +1476,8 @@ def main() -> None:
             print(f"Warning: failed to persist bridge state: {e}", flush=True)
 
     get_registry().dump_json()
+    _flush_observability(context="session_stopped", correlation_id=session_marker)
+    _stop_metrics_exporter()
     if log_handler:
         log_handler.close()
     print("\nPhase J session stopped.", flush=True)

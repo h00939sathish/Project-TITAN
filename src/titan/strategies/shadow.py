@@ -1,7 +1,10 @@
 """Shadow deployment — run strategies in read-only mode alongside live."""
 
-from dataclasses import dataclass, field
+from __future__ import annotations
+
 from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass
@@ -21,16 +24,21 @@ class ShadowDeployer:
     Tracks what a strategy *would* have done had it been live.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._shadow_trades: dict[str, list[ShadowTrade]] = defaultdict(list)
 
     def record(self, trade: ShadowTrade) -> None:
         self._shadow_trades[trade.strategy_id].append(trade)
 
+    def strategy_ids(self) -> list[str]:
+        return sorted(self._shadow_trades.keys())
+
     def trades_for(self, strategy_id: str) -> list[ShadowTrade]:
         return list(self._shadow_trades.get(strategy_id, []))
 
-    def compare_to_live(self, strategy_id: str, live_trades: list[ShadowTrade]) -> dict:
+    def compare_to_live(
+        self, strategy_id: str, live_trades: list[ShadowTrade]
+    ) -> dict[str, Any]:
         shadow = self._shadow_trades.get(strategy_id, [])
         if not shadow and not live_trades:
             return {}

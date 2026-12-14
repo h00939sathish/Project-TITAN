@@ -1,0 +1,35 @@
+{
+  "debate": {
+    "missing_seats": [
+      "agy",
+      "gemini",
+      "opencode",
+      "claude",
+      "crush",
+      "freebuff",
+      "hermes"
+    ],
+    "opinions": [
+      {
+        "critique": "VERDICT: ADVISORY\n\nCRITIQUE: The supplied record shows no buys, sells, fills, open positions, shadow trades, or strategy grades. Equity equals cash at $101,283.05, with day PnL +$0.00; buying power is not deployed exposure. With no fills or quotes, commissions, spread, and slippage cannot be assessed, and the flat snapshot does not establish strategy performance. There is no basis to keep, watch, retire, or promote a strategy (AGENTS.md:23-26; OPERATING_PRINCIPLES.md:17,27). This is my opening position; no opposing case has been offered, and the central objection to a positive grade\u00e2\u20ac\u201dno realized strategy evidence\u00e2\u20ac\u201dremains unanswered.\n\nNEXT_HYPOTHESIS: (none) \u00e2\u20ac\u201d today\u00e2\u20ac\u2122s empty activity provides no basis for a new hypothesis. The repository already names CM-001 as its priority candidate and specifies its counter-mechanism and data requirements (CROSS_MARKET_ALPHA_CHARTER.md:47-60; ADR-033:37-46,58-60).",
+        "next_hypothesis_idea": "(none) \u00e2\u20ac\u201d today\u00e2\u20ac\u2122s empty activity provides no basis for a new hypothesis. The repository already names CM-001 as its priority candidate and specifies its counter-mechanism and data requirements (CROSS_MARKET_ALPHA_CHARTER.md:47-60; ADR-033:37-46,58-60).",
+        "seat_id": "codex",
+        "verdict": "ADVISORY"
+      }
+    ],
+    "status": "INCOMPLETE",
+    "synthesis": "Advisory panel (INCOMPLETE): codex=ADVISORY | missing=agy,gemini,opencode,claude,crush,freebuff,hermes",
+    "trading_date": "2026-12-01"
+  },
+  "facts": {
+    "account_equity": 101283.05,
+    "buying_power": 405132.2,
+    "cash": 101283.05,
+    "day_pnl_usd": 0.0,
+    "fills": [],
+    "open_positions": [],
+    "shadow_by_strategy": {},
+    "trading_date": "2026-12-01"
+  },
+  "grades": []
+}

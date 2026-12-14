@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::str::FromStr;
 use pyo3::prelude::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -32,6 +33,13 @@ pub struct PositionDrift {
     pub actual_quantity: i64,
     #[pyo3(get)]
     pub quantity_drift: i64,
+    #[pyo3(get)]
+    pub expected_quantity_str: String,
+    #[pyo3(get)]
+    pub actual_quantity_str: String,
+    #[pyo3(get)]
+    pub quantity_drift_str: String,
+    pub(crate) drift_fraction_val: f64,
 }
 
 // ─── ReconciliationResult ────────────────────────────────────────────────────────
@@ -96,17 +104,52 @@ pub struct BrokerPosition {
     pub side: String,
     #[pyo3(get)]
     pub quantity: i64,
+    pub(crate) exact_quantity_dec: Decimal,
 }
 
 #[pymethods]
 impl BrokerPosition {
     #[new]
-    pub fn new(instrument_id: String, side: String, quantity: i64) -> Self {
-        Self {
+    #[pyo3(signature = (instrument_id, side, quantity, exact_quantity=None))]
+    pub fn new(
+        instrument_id: String,
+        side: String,
+        quantity: i64,
+        exact_quantity: Option<&str>,
+    ) -> PyResult<Self> {
+        let exact_quantity_dec = match exact_quantity {
+            Some(raw) => Decimal::from_str(raw.trim()).map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "Invalid exact_quantity '{}': {}",
+                    raw, e
+                ))
+            })?,
+            None => Decimal::from(quantity),
+        };
+        Ok(Self {
             instrument_id,
             side,
             quantity,
-        }
+            exact_quantity_dec,
+        })
+    }
+
+    #[staticmethod]
+    pub fn fractional(instrument_id: String, side: String, quantity: &str) -> PyResult<Self> {
+        let dec = Decimal::from_str(quantity.trim()).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("Invalid quantity '{}': {}", quantity, e))
+        })?;
+        Ok(Self {
+            instrument_id,
+            side,
+            quantity: dec.floor().to_i64().unwrap_or(0),
+            exact_quantity_dec: dec,
+        })
+    }
+
+    #[getter]
+    pub fn exact_quantity(&self) -> String {
+        self.exact_quantity_dec.to_string()
     }
 }
 
@@ -143,33 +186,31 @@ impl ReconciliationEngine {
 
         for (inst_id, pos) in &portfolio.positions {
             let broker_pos = broker_map.get(inst_id.as_str());
-            let (expected_side, expected_qty) = signed_position(pos.side, pos.quantity);
-            let (actual_side, actual_qty) = match broker_pos {
-                Some(bp) => (bp.side.clone(), signed_broker(&bp.side, bp.quantity)),
-                None => ("FLAT".to_string(), 0),
+            let (expected_side, expected_dec) =
+                signed_position_dec(pos.side, pos.exact_quantity_dec);
+            let (actual_side, actual_dec) = match broker_pos {
+                Some(bp) => (bp.side.clone(), signed_broker_dec(&bp.side, bp.exact_quantity_dec)),
+                None => ("FLAT".to_string(), Decimal::ZERO),
             };
-            let quantity_drift = (expected_qty - actual_qty).unsigned_abs() as i64;
-            position_drifts.push(PositionDrift {
-                instrument_id: inst_id.clone(),
+            position_drifts.push(build_position_drift(
+                inst_id.clone(),
                 expected_side,
-                expected_quantity: expected_qty,
+                expected_dec,
                 actual_side,
-                actual_quantity: actual_qty,
-                quantity_drift,
-            });
+                actual_dec,
+            ));
         }
 
         for bp in &broker_positions {
             if !portfolio.positions.contains_key(&bp.instrument_id) {
-                let (actual_side, actual_qty) = (bp.side.clone(), signed_broker(&bp.side, bp.quantity));
-                position_drifts.push(PositionDrift {
-                    instrument_id: bp.instrument_id.clone(),
-                    expected_side: "FLAT".to_string(),
-                    expected_quantity: 0,
-                    actual_side,
-                    actual_quantity: actual_qty,
-                    quantity_drift: actual_qty.unsigned_abs() as i64,
-                });
+                let actual_dec = signed_broker_dec(&bp.side, bp.exact_quantity_dec);
+                position_drifts.push(build_position_drift(
+                    bp.instrument_id.clone(),
+                    "FLAT".to_string(),
+                    Decimal::ZERO,
+                    bp.side.clone(),
+                    actual_dec,
+                ));
             }
         }
 
@@ -210,12 +251,7 @@ impl ReconciliationEngine {
         let mut severity = ReconciliationDriftSeverity::InSync;
 
         for pd in drifts {
-            let max_qty = pd
-                .expected_quantity
-                .abs()
-                .max(pd.actual_quantity.abs())
-                .max(1);
-            let drift_fraction = pd.quantity_drift as f64 / max_qty as f64;
+            let drift_fraction = pd.drift_fraction_val;
 
             if drift_fraction > self.config.critical_drift_fraction {
                 return ReconciliationDriftSeverity::Critical;
@@ -248,19 +284,52 @@ impl ReconciliationEngine {
 
 // ─── Private helpers ─────────────────────────────────────────────────────────────
 
-fn signed_broker(side: &str, quantity: i64) -> i64 {
+fn signed_broker_dec(side: &str, quantity: Decimal) -> Decimal {
     match side.to_ascii_uppercase().as_str() {
         "LONG" | "BUY" => quantity,
         "SHORT" | "SELL" => -quantity.abs(),
-        _ => 0,
+        _ => Decimal::ZERO,
     }
 }
 
-fn signed_position(side: PositionSide, quantity: u64) -> (String, i64) {
+fn signed_position_dec(side: PositionSide, quantity: Decimal) -> (String, Decimal) {
     match side {
-        PositionSide::Flat => ("FLAT".to_string(), 0),
-        PositionSide::Long => ("LONG".to_string(), quantity as i64),
-        PositionSide::Short => ("SHORT".to_string(), -(quantity as i64)),
+        PositionSide::Flat => ("FLAT".to_string(), Decimal::ZERO),
+        PositionSide::Long => ("LONG".to_string(), quantity),
+        PositionSide::Short => ("SHORT".to_string(), -quantity),
+    }
+}
+
+fn build_position_drift(
+    instrument_id: String,
+    expected_side: String,
+    expected_dec: Decimal,
+    actual_side: String,
+    actual_dec: Decimal,
+) -> PositionDrift {
+    let drift_dec = (expected_dec - actual_dec).abs();
+    let max_dec = expected_dec.abs().max(actual_dec.abs());
+    let drift_fraction_val = if max_dec > Decimal::ZERO {
+        (drift_dec / max_dec).to_f64().unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let quantity_drift = if drift_dec > Decimal::ZERO {
+        drift_dec.ceil().to_i64().unwrap_or(1).max(1)
+    } else {
+        0
+    };
+    PositionDrift {
+        instrument_id,
+        expected_side,
+        expected_quantity: expected_dec.to_i64().unwrap_or(0),
+        actual_side,
+        actual_quantity: actual_dec.to_i64().unwrap_or(0),
+        quantity_drift,
+        expected_quantity_str: expected_dec.to_string(),
+        actual_quantity_str: actual_dec.to_string(),
+        quantity_drift_str: drift_dec.to_string(),
+        drift_fraction_val,
     }
 }
 
@@ -277,16 +346,12 @@ mod tests {
 
     fn apply(engine: &mut PortfolioEngine, instrument: &str, side: &str, qty: u64, price: i64) {
         engine
-            .apply_fill(instrument, side, qty, &Money::new(&price.to_string(), "USD"))
+            .apply_fill(instrument, side, qty, &Money::new(&price.to_string(), "USD"), None)
             .unwrap();
     }
 
     fn broker_pos(instrument: &str, side: &str, qty: i64) -> BrokerPosition {
-        BrokerPosition {
-            instrument_id: instrument.to_string(),
-            side: side.to_string(),
-            quantity: qty,
-        }
+        BrokerPosition::new(instrument.to_string(), side.to_string(), qty, None).unwrap()
     }
 
     #[test]
@@ -402,5 +467,33 @@ mod tests {
         );
         assert_eq!(result.severity, ReconciliationDriftSeverity::Warning);
         assert_eq!(result.position_drifts.len(), 3);
+    }
+
+    #[test]
+    fn test_fractional_crypto_reconciliation_detects_drift() {
+        let mut p = engine();
+        p.apply_decimal_fill(
+            "BTC/USD",
+            "buy",
+            &crate::types::Quantity::new("0.025"),
+            &Money::new("60000", "USD"),
+            None,
+        ).unwrap();
+        let re = ReconciliationEngine::new(None);
+        let synced = re.compare(
+            &p,
+            vec![BrokerPosition::fractional("BTC/USD".to_string(), "LONG".to_string(), "0.025").unwrap()],
+            &Money::new("98500", "USD"),
+        );
+        assert_eq!(synced.severity, ReconciliationDriftSeverity::InSync);
+
+        let drifted = re.compare(
+            &p,
+            vec![BrokerPosition::fractional("BTC/USD".to_string(), "LONG".to_string(), "0.020").unwrap()],
+            &Money::new("98500", "USD"),
+        );
+        assert_eq!(drifted.severity, ReconciliationDriftSeverity::Critical);
+        assert!(drifted.position_drifts[0].quantity_drift > 0);
+        assert_eq!(drifted.position_drifts[0].quantity_drift_str, "0.005");
     }
 }

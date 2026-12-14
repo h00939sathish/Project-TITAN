@@ -25,6 +25,7 @@ from titan.execution import (
     PaperConfig,
     PaperTradingEngine,
 )
+from titan.execution.provider_factory import build_execution_providers
 
 load_dotenv()
 
@@ -69,10 +70,15 @@ def _build_engine() -> PaperTradingEngine:
         account_id=account_id,
     )
 
-    adapter = AlpacaAdapter(
-        api_key=api_key,
-        secret_key=api_secret,
-        base_url=base_url or None,
+    adapter, _, _, _ = build_execution_providers(
+        broker="alpaca",
+        data_provider="replay",
+        feed_factory=None,
+        adapter_factory=lambda _b: AlpacaAdapter(
+            api_key=api_key,
+            secret_key=api_secret,
+            base_url=base_url or None,
+        ),
     )
 
     return PaperTradingEngine(config, adapter)

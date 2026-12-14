@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
+from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
 from titan.data.equities_universe import EquitiesUniverseData
 
 
@@ -188,7 +189,7 @@ def simulate_factor_portfolio(
     bottom_k: int = 3,
     rebalance_freq_days: int = 21,
     gross_exposure: float = 1.0,
-    cost_model: VenueCostSchedule | None = None,
+    cost_model: VenueCostSchedule | AlpacaEquityCostModel | None = None,
 ) -> FactorSimulationResult:
     """Simulates a dollar-neutral long/short factor portfolio.
 
@@ -197,10 +198,15 @@ def simulate_factor_portfolio(
     gross_exposure : float
         Total gross exposure across both legs (default 1.0 = +50% long / -50% short;
         2.0 = +100% long / -100% short). Always maintains zero net dollar exposure.
-    cost_model : VenueCostSchedule | None
-        Venue cost schedule with explicit provenance and assumption layer.
+    cost_model : VenueCostSchedule | AlpacaEquityCostModel | None
+        Venue cost schedule or canonical AlpacaEquityCostModel.
     """
-    cost = cost_model or VenueCostSchedule.standard_us_equity()
+    alpaca_model = cost_model if isinstance(cost_model, AlpacaEquityCostModel) else None
+    cost = (
+        alpaca_model.to_venue_cost_schedule()
+        if alpaca_model is not None
+        else (cost_model or VenueCostSchedule.standard_us_equity())
+    )
     prices = universe.prices
     returns = universe.returns
 
@@ -256,13 +262,46 @@ def simulate_factor_portfolio(
     borrow_costs = short_w.abs().sum(axis=1) * daily_borrow_rate
 
     # 2. Turnover friction (commissions + spread + slippage + regulatory fees) on rebalances
-    delta_w = weights.diff().abs().sum(axis=1).fillna(0.0)
-    # Commission approx: delta_w / avg_share_price * commission_per_share
-    comm_rate = cost.commission_per_share_usd / cost.assumed_avg_share_price
-    commission_costs = delta_w * comm_rate
-    spread_costs = delta_w * (cost.spread_bps * 1e-4)
-    slippage_costs = delta_w * (cost.slippage_bps * 1e-4)
-    regulatory_costs = delta_w * (cost.regulatory_fees_bps * 1e-4)
+    delta_w_mat = weights.diff().fillna(0.0)
+    delta_w = delta_w_mat.abs().sum(axis=1).fillna(0.0)
+    if alpaca_model is not None:
+        base_equity = Decimal("100000")
+        commission_costs = pd.Series(0.0, index=common_index)
+        spread_costs = pd.Series(0.0, index=common_index)
+        slippage_costs = pd.Series(0.0, index=common_index)
+        regulatory_costs = pd.Series(0.0, index=common_index)
+        for ts in common_index:
+            dw_row = delta_w_mat.loc[ts]
+            nonzero = dw_row[dw_row != 0.0]
+            if nonzero.empty:
+                continue
+            comm_sum = Decimal("0")
+            spread_sum = Decimal("0")
+            slip_sum = Decimal("0")
+            reg_sum = Decimal("0")
+            for sym, dw in nonzero.items():
+                px = float(prices.loc[ts, sym])
+                if not np.isfinite(px) or px <= 0.0:
+                    continue
+                notional = abs(float(dw)) * float(base_equity)
+                shares = Decimal(str(notional)) / Decimal(str(px))
+                side = "buy" if dw > 0 else "sell"
+                bd = alpaca_model.calculate_cost(side=side, shares=shares, price=Decimal(str(px)), is_etb=True)
+                comm_sum += bd.commission_usd
+                spread_sum += bd.spread_usd
+                slip_sum += bd.slippage_usd
+                reg_sum += bd.sec_fee_usd + bd.finra_taf_usd + bd.cat_fee_usd
+            commission_costs.loc[ts] = float(comm_sum / base_equity)
+            spread_costs.loc[ts] = float(spread_sum / base_equity)
+            slippage_costs.loc[ts] = float(slip_sum / base_equity)
+            regulatory_costs.loc[ts] = float(reg_sum / base_equity)
+    else:
+        # Commission approx: delta_w / avg_share_price * commission_per_share
+        comm_rate = cost.commission_per_share_usd / cost.assumed_avg_share_price
+        commission_costs = delta_w * comm_rate
+        spread_costs = delta_w * (cost.spread_bps * 1e-4)
+        slippage_costs = delta_w * (cost.slippage_bps * 1e-4)
+        regulatory_costs = delta_w * (cost.regulatory_fees_bps * 1e-4)
 
     total_friction = borrow_costs + commission_costs + spread_costs + slippage_costs + regulatory_costs
     net_daily = gross_daily - total_friction

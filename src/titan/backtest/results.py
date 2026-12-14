@@ -21,14 +21,29 @@ class BacktestResult:
     evidence_artifact: dict | None = None
 
     @staticmethod
-    def compute(equity_curve: list[float], trades: list[dict],
-                exposure_curve: list[float] | None = None) -> "BacktestResult":
-        return _compute_backtest(equity_curve, trades, exposure_curve)
+    def compute(
+        equity_curve: list[float],
+        trades: list[dict],
+        exposure_curve: list[float] | None = None,
+        *,
+        periods_per_year: float = 252.0,
+    ) -> "BacktestResult":
+        return _compute_backtest(
+            equity_curve,
+            trades,
+            exposure_curve,
+            periods_per_year=periods_per_year,
+        )
 
 
 
-def _compute_backtest(equity_curve: list[float], trades: list[dict],
-                      exposure_curve: list[float] | None = None) -> BacktestResult:
+def _compute_backtest(
+    equity_curve: list[float],
+    trades: list[dict],
+    exposure_curve: list[float] | None = None,
+    *,
+    periods_per_year: float = 252.0,
+) -> BacktestResult:
     if not equity_curve or len(equity_curve) < 2:
         return BacktestResult()
 
@@ -50,8 +65,8 @@ def _compute_backtest(equity_curve: list[float], trades: list[dict],
         if prev > 0:
             daily_returns.append((equity_curve[i] - prev) / prev)
 
-    sharpe = _compute_sharpe(daily_returns)
-    vol = _compute_volatility(daily_returns)
+    sharpe = _compute_sharpe(daily_returns, periods_per_year=periods_per_year)
+    vol = _compute_volatility(daily_returns, periods_per_year=periods_per_year)
     tail_loss = _compute_tail_loss(daily_returns)
 
     gross_profit = sum(t.get("pnl", 0) for t in trades if t.get("pnl", 0) > 0)
@@ -91,21 +106,25 @@ def _compute_backtest(equity_curve: list[float], trades: list[dict],
     )
 
 
-def _compute_sharpe(daily_returns: list[float]) -> float:
+def _compute_sharpe(daily_returns: list[float], *, periods_per_year: float = 252.0) -> float:
+    if periods_per_year <= 0:
+        raise ValueError("periods_per_year must be positive")
     if len(daily_returns) < 2:
         return 0.0
     avg = sum(daily_returns) / len(daily_returns)
     variance = sum((r - avg) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
     std = sqrt(variance) if variance > 0 else 1e-10
-    return (avg / std) * sqrt(252) if std > 0 else 0.0
+    return (avg / std) * sqrt(periods_per_year) if std > 0 else 0.0
 
 
-def _compute_volatility(daily_returns: list[float]) -> float:
+def _compute_volatility(daily_returns: list[float], *, periods_per_year: float = 252.0) -> float:
+    if periods_per_year <= 0:
+        raise ValueError("periods_per_year must be positive")
     if len(daily_returns) < 2:
         return 0.0
     avg = sum(daily_returns) / len(daily_returns)
     var = sum((r - avg) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
-    return sqrt(var) * sqrt(252) * 100 if var > 0 else 0.0
+    return sqrt(var) * sqrt(periods_per_year) * 100 if var > 0 else 0.0
 
 
 def _compute_tail_loss(daily_returns: list[float]) -> float:

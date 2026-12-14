@@ -73,3 +73,11 @@ def test_same_timestamp_burst_is_still_throttled_in_replay():
     bars = fx_bars(n=1) * 12  # twelve intents at one simulated instant
     result = ReplayEngine(Alternator(), bars, tick_size="0.00001").run()
     assert result.rejected_intents == 2
+
+
+def test_replay_engine_debits_configured_commission_from_cash():
+    bars = fx_bars(n=4, start=100.0, step=0.0, instrument="AAPL")
+    res_free = ReplayEngine(Alternator(), bars, commission_bps=0.0, intent_qty=10).run()
+    res_paid = ReplayEngine(Alternator(), bars, commission_bps=10.0, intent_qty=10).run()
+    assert float(res_paid.total_commission) > 0.0
+    assert float(res_paid.final_cash) < float(res_free.final_cash)

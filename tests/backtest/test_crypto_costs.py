@@ -48,3 +48,13 @@ def test_maker_fee_calculation():
     assert vip1.maker_fee(notional, perp=False) == Decimal("2.0")  # 10k * 2 bps = $2.00
     assert vip1.taker_fee(notional, perp=True) == Decimal("4.0")  # 10k * 4 bps = $4.00
     assert vip1.taker_fee(notional, perp=False) == Decimal("5.0")  # 10k * 5 bps = $5.00
+
+
+def test_alpaca_crypto_tier1_schedule():
+    alpaca = CryptoCostModel.alpaca_crypto_tier1()
+    notional = Decimal("10000")
+    assert alpaca.venue_id == "alpaca-crypto"
+    assert alpaca.spot_maker == Decimal("0.0015")  # 15 bps
+    assert alpaca.spot_taker == Decimal("0.0025")  # 25 bps
+    assert alpaca.maker_fee(notional, perp=False) == Decimal("15.0")
+    assert alpaca.taker_fee(notional, perp=False) == Decimal("25.0")

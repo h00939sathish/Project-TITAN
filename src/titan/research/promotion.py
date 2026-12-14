@@ -21,6 +21,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from titan.backtest.alpaca_equity_costs import AlpacaEquityCostModel
 from titan.backtest.fills import BarConservativeFillModel
 from titan.backtest.results import BacktestResult
 from titan.research.db import ResearchDB, DEFAULT_DB_PATH
@@ -58,7 +59,11 @@ class GateResult:
 
 
 def _strategy_return_series(
-    strategy_id: str, params: dict, bars: list[dict]
+    strategy_id: str,
+    params: dict,
+    bars: list[dict],
+    *,
+    cost_model: AlpacaEquityCostModel | None = None,
 ) -> list[float]:
     """Derive a real per-bar strategy return series by running the registered
     signal over the bars (long/flat position). Returns [] when the strategy is
@@ -74,11 +79,13 @@ def _strategy_return_series(
     prev_close = None
     pos = 0.0
     prev_pos = 0.0
-    
-    # Cost assumptions (e.g. 0.5 bps slippage, 1.0 bps commission = 1.5 bps)
-    cost_bps = 1.5
-    cost_fraction = cost_bps / 10000.0
-    
+
+    model = cost_model or AlpacaEquityCostModel.standard_retail()
+    base_bps = float(model.half_spread_bps + model.slippage_bps)
+    sec_bps = float(model.sec_fee_rate) * 10000.0
+    cost_fraction = base_bps / 10000.0
+    sell_extra_fraction = sec_bps / 10000.0
+
     for bar in bars:
         close = bar.get("close")
         if close is None:
@@ -90,13 +97,15 @@ def _strategy_return_series(
             pos = 1.0
         elif sig == "SELL":
             pos = 0.0
-            
+
         if prev_close is None or prev_close == 0:
             series.append(0.0)
         else:
             trade_cost = 0.0
             if pos != prev_pos:
                 trade_cost = cost_fraction * abs(pos - prev_pos)
+                if pos < prev_pos:
+                    trade_cost += sell_extra_fraction * abs(pos - prev_pos)
             
             raw_ret = prev_pos * (close / prev_close - 1.0)
             series.append(round(raw_ret - trade_cost, 8))

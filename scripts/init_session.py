@@ -41,6 +41,7 @@ from dotenv import load_dotenv
 
 from titan._core import Money, ReconciliationConfig, RiskConfig
 from titan.execution import PaperConfig, PaperTradingEngine
+from titan.execution.provider_factory import build_execution_providers
 from titan.risk.session_initialization import InitializerApproval, SessionInitialization, new_nonce
 
 # scripts/ is not a package: make sibling imports resolve regardless of cwd
@@ -49,9 +50,10 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-# Reuse the session runner's config/adapter construction so the initialized
-# store is byte-for-byte compatible with the session that will run on it.
-from paper_session import _bar_seconds, _build_adapter, _merge_config
+# Reuse the session runner's config resolution so the initialized store is
+# byte-for-byte compatible with the session that will run on it. Adapter
+# construction is centralized in build_execution_providers (Task 3).
+from paper_session import _bar_seconds, _merge_config
 
 MIN_APPROVERS = 2
 
@@ -165,7 +167,9 @@ def main() -> int:
     # before the process exits (ADR-020: refusal audit trail is mandatory).
     paper_config, state_path = _build_config(args)
     paper_config.authorized_approvers = tuple(sorted(authorized))
-    adapter = _build_adapter(args.mode, use_tws=False)
+    adapter, _, _, _ = build_execution_providers(
+        mode=args.mode, data_provider="replay", feed_factory=None
+    )
     engine = PaperTradingEngine(paper_config, adapter)
 
     def _refuse(reason: str, message: str) -> int:
